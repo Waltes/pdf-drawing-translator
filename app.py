@@ -3669,6 +3669,35 @@ def _selftest():
         import shutil
         shutil.rmtree(tmp, ignore_errors=True)
 
+    # 转 Word：这一步只能靠「真出一份文件」来验。docx 的母版、字体测量、
+    # 底图渲染任何一环在打包后失效，报错都指向库内部，看不出是打包漏了文件 ——
+    # 而这三样恰恰都是静态分析容易漏的东西。定制版才有这个功能，通用版跳过。
+    if _edition.word_export():
+        import shutil
+        import tempfile
+        wdir = tempfile.mkdtemp(prefix="pdftr_word_")
+        try:
+            from core import word_export
+            spdf = os.path.join(wdir, "w.pdf")
+            dx = pymupdf.open()
+            pg = dx.new_page(width=300, height=200)
+            pg.insert_text((40, 80), "Frame 50x50x2.5mm", fontsize=11)
+            dx.save(spdf)
+            dx.close()
+            out = os.path.join(wdir, "w.docx")
+            info = word_export.export_pdf(spdf, out)
+            size = os.path.getsize(out) if os.path.exists(out) else 0
+            # 文件太小说明只写了个空壳；文本框数为 0 说明文字层没写进去
+            check(T("转 Word 出得了可编辑文件"),
+                  size > 3000 and info.get("boxes", 0) >= 1,
+                  f"{size // 1024} KB · {info.get('boxes', 0)} 个文本框 · "
+                  f"用时 {info.get('seconds', 0)}s")
+        except Exception as exc:
+            check(T("转 Word 出得了可编辑文件"), False,
+                  f"{type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(wdir, ignore_errors=True)
+
     # 转曲文字检测：绝不能把文字层里已经有的字报成「曲线文字」。
     # 误报的代价是每次出图都多出一串假警报要人工核，
     # 比不报更糟 —— 用户会直接无视整份清单。

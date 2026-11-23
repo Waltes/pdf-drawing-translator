@@ -379,6 +379,7 @@ EN = {
     "导出时机": "When",
     "手动：翻完点按钮": "Manual — click the button",
     "自动：每次翻完都导出": "Automatic — every run",
+    "转 Word 出得了可编辑文件": "Word export produces an editable file",
     "转 Word": "To Word",
     "转换中…": "Converting…",
     "还没有可转的文件。先翻译，翻完再点这里。":
