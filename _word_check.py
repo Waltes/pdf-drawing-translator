@@ -44,6 +44,21 @@ def _norm(t):
              .replace("\u200b", "").strip())
 
 
+def _dedupe_tuple(spans):
+    """把「同文本、位置重合」的重影去掉一条（字号大的留）。
+
+    直接调用导出模块里的那份实现，不在这里另写一套 ——
+    判据写两遍就会漂，之前就是这里还在用「起点差 1.5pt」的旧判据，
+    而导出已经改成按外框重叠面积判，两边对不上，白报一堆「Word 里没找到」。
+    """
+    from core.word_export import _dedupe_ghosts
+    dicts = [{"text": t, "size": size, "bbox": box, "origin": org}
+             for t, box, size, org in spans]
+    keep = _dedupe_ghosts(dicts)
+    ids = {id(d) for d in keep}
+    return [sp for sp, d in zip(spans, dicts) if id(d) in ids]
+
+
 def spans_of(page):
     """
     取文字块。**带 origin（基线起点）**。
@@ -74,14 +89,25 @@ def compare(src_pdf, out_pdf):
     for i in range(min(len(a), len(b))):
         sa = spans_of(a[i])
         sb = spans_of(b[i])
+        # 源侧先按导出时同样的规则去掉重影，两边才对得上。
+        # 不去的话，被去重掉的那条在 Word 里必然找不到，只能配到同页别处
+        # 文字相同的对象上（页眉配标题），白报一个几十磅的偏差。
+        sa = _dedupe_tuple(sa)
         used = set()
         for t, box, size, org in sa:
+            # 候选里挑「离原位置最近」的那个，不能取第一个同名。
+            # 一页里常有几处文字完全相同（页眉和下面的大标题就是同一句话，
+            # 只是字号不同），取第一个会把 6pt 页眉配到 24pt 标题上，
+            # 凭空白报一个 50pt 的偏差，逼人去查一个不存在的错。
             hit = None
+            best = 1e9
             for j, (t2, _b2, _s2, org2) in enumerate(sb):
                 if j in used or _norm(t2) != _norm(t):
                     continue
-                hit = (j, org2)
-                break
+                dist = abs(org2[0] - org[0]) + abs(org2[1] - org[1])
+                if dist < best:
+                    best = dist
+                    hit = (j, org2)
             if hit is None:
                 rows.append((999, 999, i + 1, t[:30], size, "Word 里没找到"))
                 continue

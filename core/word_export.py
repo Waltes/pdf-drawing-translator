@@ -23,10 +23,13 @@
     客户机器上不一定装，装了的版本也未必肯被脚本调用。
 """
 
+import difflib
 import io
 import math
 import os
+import re
 import time
+import unicodedata
 
 import pymupdf
 
@@ -211,6 +214,100 @@ def _spans_of(page):
     return out
 
 
+def _ghost_key(text):
+    """
+    重影比对用的键：抹平「同一句话的两种写法」。
+
+    客户这批 PDF 的文字层是双写的，两条之间常见三种差异：
+        全角括号（GB/T 700） vs 半角括号 (GB/T 700)
+        破折号「—」        vs 汉字「一」
+        不间断空格 \\xa0     vs 普通空格
+    这三种都要在比对时抹平，否则重影认不出来。破折号统一换成连字符而不是
+    直接删掉：删掉的话「一档」和「档」会撞成同一个键，把两个真标注误合并。
+    """
+    t = unicodedata.normalize("NFKC", text)
+    t = re.sub(r"[\s\u00a0]", "", t)
+    return re.sub(r"[\u2014\u2013\u2012\u2015\u2500\uFF0D\u2010\u2011\u002D\u4E00]", "-", t)
+
+
+def _looks_same(a, b):
+    """
+    两串文字像不像「同一句话的两个版本」。
+
+    只判完全相等不够用：这份 PDF 的双写层里，两条连数字都写法不同 ——
+    「最小厚度2.0 mm」对「最小厚度2 mm」、「3.0 mm。」对「3 mm.」。
+    完全相等认不出它们，可它们在页面上叠成一团黑。
+
+    处理顺序：先把「数字尾部的 .0」抹掉（2.0mm → 2mm）再判等，
+    这一步能干净地吃掉两套写法的差异，又不会把 3mm 和 5mm 判成一句；
+    剩下的残差交给相似度，阈值 0.9 —— 比这更松就会把「3 mm」和
+    「5 mm」这种只差一个字符的真差异吞掉。
+    """
+    if a == b:
+        return True
+    la, lb = len(a), len(b)
+    if min(la, lb) < 6:
+        return False
+    if max(la, lb) > min(la, lb) * 1.6 + 2:
+        return False
+    if re.sub(r"\.0+(?=\D)", "", a) == re.sub(r"\.0+(?=\D)", "", b):
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.9
+
+
+def _overlap_ratio(ba, bb):
+    """
+    两个矩形「压在一起」的程度：交叠面积 / 较小那个的面积。
+
+    为什么不用「起点差多少」：这份文件的两套文字左边并不重合，
+    字号不同导致起点就差 9pt，可它们整行是压在一起的。
+    用面积比才对得上「视觉上是不是同一处」这件事。
+    """
+    ax0, ay0, ax1, ay1 = ba
+    bx0, by0, bx1, by1 = bb
+    w = min(ax1, bx1) - max(ax0, bx0)
+    h = min(ay1, by1) - max(ay0, by0)
+    if w <= 0 or h <= 0:
+        return 0.0
+    inter = w * h
+    sa = max((ax1 - ax0) * (ay1 - ay0), 1e-6)
+    sb = max((bx1 - bx0) * (by1 - by0), 1e-6)
+    return inter / min(sa, sb)
+
+
+def _dedupe_ghosts(spans):
+    """
+    去掉「同一句话被写了两遍」的重影。
+
+    在 PDF 里两条位置几乎重合，渲染出来贴成一行，看着只是略粗；
+    转进 Word 后它们变成两个各自独立排版的文本框，字号再被取整到半磅，
+    两条就错开显出重影 —— 客户第一眼会认为「转坏了」。
+
+    判据三条同时满足才算重影：外框重叠程度够高（≥0.75 的较小框面积）、
+    字号相差不到 1.5pt（同一条被排两遍，字号不会差太多）、文字判同。
+    重叠这一条是关键：图纸上两个不同标注不可能压在同一点，压了就谁也看不见。
+    """
+    out = []
+    for sp in spans:
+        k = _ghost_key(sp["text"])
+        hit = -1
+        for i in range(len(out) - 1, -1, -1):
+            o = out[i]
+            if abs(o["size"] - sp["size"]) >= 1.5:
+                continue
+            if _overlap_ratio(o["bbox"], sp["bbox"]) < 0.75:
+                continue
+            if _looks_same(_ghost_key(o["text"]), k):
+                hit = i
+                break
+        if hit < 0:
+            out.append(sp)
+        elif sp["size"] > out[hit]["size"]:
+            # 留字号大的那条：两条叠在一起时，视觉上盖在上面的是它
+            out[hit] = sp
+    return out
+
+
 def _strip_text(page):
     """
     把这一页的文字层擦掉，只留线条和图片。
@@ -381,8 +478,10 @@ def export_pdf(pdf_path, docx_path, dpi=300, progress=None, measure=None):
         w_emu = int(round(rect.width * to_pt))
         h_emu = int(round(rect.height * to_pt))
 
-        # 文字先取出来（取完就擦），顺序不能反
-        spans = _spans_of(page)
+        # 文字先取出来（取完就擦），顺序不能反。
+        # 擦除按页面里的全部文字来擦（_strip_text 自己遍历），
+        # 去重只作用于建框用的这份列表：两条都擦干净，只摆一个框。
+        spans = _dedupe_ghosts(_spans_of(page))
         _strip_text(page)
 
         # 底图：剥掉文字后渲染，所以图上不会重影（文字只有上面那层）
