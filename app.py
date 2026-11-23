@@ -1546,6 +1546,9 @@ class SettingsDialog:
         save_config(cfg)
         self.app.translator.reload_llm(cfg)
         self.app.apply_ui_config(cfg.get("ui", {}))
+        # 主窗口那份配置也要跟着换。不换的话，刚勾上的「翻译完自动导出 Word」
+        # 要等下次启动才生效 —— 用户会以为这个开关是坏的。
+        self.app.cfg = cfg
         self._close()
 
     def _write(self, text, tag="dim"):
@@ -1678,6 +1681,10 @@ class App(GlassWindow):
         self.out_dir = ""
         self.msg_q = queue.Queue()
         self.busy = False
+        # 整份配置留一份在 App 上：工作线程要问「翻完要不要自动出 Word」，
+        # 不能每次都去读磁盘，也不该去问设置窗（它关掉之后就没了）。
+        # 设置里保存完会把它换掉，见 SettingsDialog._save。
+        self.cfg = load_config()
         # 本轮可转 Word 的文件：[(译文 PDF, 目标 docx)]。
         # 每轮开始时清空 —— 上一轮的文件还留在这里的话，用户换了目录再点
         # 「转 Word」会去写上一轮那个文件夹，甚至写进已被删掉的路径。
@@ -2172,6 +2179,11 @@ class App(GlassWindow):
         self._fill_list()
         self.refresh_strip()
         self._draw_progress()
+        # 重建后「转 Word」默认是灰的，但这一轮翻好的文件还在登记表里。
+        # 不接回来的话，用户改个配色再想转 Word，按钮就点不动了，
+        # 只能把图纸重翻一遍。
+        if getattr(self, "btn_word", None) is not None and self.word_jobs:
+            self.btn_word.set_enabled(not self.busy)
         self._apply_opacity()
         self._apply_shape()
 
