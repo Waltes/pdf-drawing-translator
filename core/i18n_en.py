@@ -386,9 +386,28 @@ EN = {
         "Nothing to convert yet. Translate first, then click here.",
     "找不到译文：{f}": "Translated file not found: {f}",
     "转 Word 失败（{e}）": "Word export failed ({e})",
-    "已导出 {f}：{n} 页、{b} 个可编辑文本框、{mb:.1f} MB":
-        "Exported {f}: {n} page(s), {b} editable text boxes, {mb:.1f} MB",
+    "已导出 {f}：{n} 页、{b} 个可编辑文本框、{sz}":
+        "Exported {f}: {n} page(s), {b} editable text boxes, {sz}",
+    "已导出 {f}：{n} 页、{t} 个表格、{sz}（按文档转，能加行改列）":
+        "Exported {f}: {n} page(s), {t} table(s), {sz} "
+        "(converted as a document — rows and columns are editable)",
     "转 Word（{i}/{n}）：{f}": "To Word ({i}/{n}): {f}",
+    "转 Word（{i}/{n}）：{f} · {m}": "To Word ({i}/{n}): {f} · {m}",
+    "按文档转": "as document",
+    "按图纸转": "as drawing",
+    "转成哪种 Word？": "Which kind of Word file?",
+    "其中 {n} 份看起来是文档（有整页表格）。\n\n"
+    "是：按文档转 —— 表格还原成 Word 表格，能加行改列，版式会重排。\n"
+    "否：按图纸转 —— 保持版式，但整页是一张图加浮字，不能加行。":
+        "{n} of them look like documents (they have full-page tables).\n\n"
+        "Yes: convert as document — tables become real Word tables, rows and "
+        "columns editable, layout reflows.\n"
+        "No: convert as drawing — layout preserved, but each page is an image "
+        "with floating text and no editable rows.",
+    "按文档转出来的目标是接着编：表格能加行改列，版式会重排，跟原文不会一模一样。":
+        "A document-mode export is meant for further editing: tables accept new "
+        "rows and columns, the layout reflows, and it will not look identical "
+        "to the original.",
     "Word 导出：成功 {a} 份，失败 {b} 份。":
         "Word export: {a} succeeded, {b} failed.",
     "线条和转曲的尺寸数字是底图，改不动；对外交付请用 PDF。":

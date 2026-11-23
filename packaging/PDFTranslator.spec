@@ -138,7 +138,8 @@ a = Analysis(
     # tkinterdnd2 靠数据文件里的 tkdnd 才认得出拖拽，必须显式声明
     # core.i18n_en 是在 T() 里按需导入的（英文界面才加载），静态分析不一定能
     # 顺着这条路径找到它 —— 漏掉的话中文界面一切正常、切成英文就崩，最难查
-    hiddenimports=["tkinterdnd2", "core.i18n_en", "core.word_export"]
+    hiddenimports=["tkinterdnd2", "core.i18n_en", "core.word_export",
+                   "core.word_doc"]
     + _ocr_hidden + _OCR_DEPS + _DOCX_DEPS,
     hookspath=[],
     hooksconfig={},

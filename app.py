@@ -2386,45 +2386,74 @@ class App(GlassWindow):
         except Exception:
             return False
 
-    def _export_one(self, pdf_path, docx_path):
+    def _export_one(self, pdf_path, docx_path, mode=None):
         """
         转一份，返回 (是否成功, 说明)。在工作线程里调用。
 
         单独抽出来是为了让「按钮」和「自动」两条路共用同一段逻辑 ——
         两份实现早晚会分叉，比如一边改了 dpi、另一边没改，
         用户会发现同一次翻译里手转的和自动转的不一样。
+
+        mode：
+            "doc"     重建结构（真表格 + 真段落），给询价单、规格书这类文档用
+            "drawing" 底图 + 浮动文本框，给图纸用
+            None      现场判断（见 core.word_doc.detect_mode）
         """
         from core import word_export
+        from core import word_doc
         name = os.path.basename(pdf_path)
         if not os.path.exists(pdf_path):
             return False, i18n.fmt("找不到译文：{f}", f=name)
+        if mode is None:
+            mode = word_doc.detect_mode(pdf_path)
         try:
-            info = word_export.export_pdf(
-                pdf_path, docx_path, dpi=word_export.DPI_DEFAULT,
-                # 进度只推进度条，不往日志里写：一页一行会把已有的翻译日志
-                # 冲得看不见，而转 Word 只要看「有没有出文件」就够了
-                progress=lambda d, t, m: self.msg_q.put(("progress", (d, t))))
+            if mode == "doc":
+                info = word_doc.export_pdf_doc(
+                    pdf_path, docx_path,
+                    # 进度只推进度条，不往日志里写：一页一行会把已有的翻译日志
+                    # 冲得看不见，而转 Word 只要看「有没有出文件」就够了
+                    progress=lambda d, t, m: self.msg_q.put(("progress", (d, t))))
+            else:
+                info = word_export.export_pdf(
+                    pdf_path, docx_path, dpi=word_export.DPI_DEFAULT,
+                    progress=lambda d, t, m: self.msg_q.put(("progress", (d, t))))
         except Exception as exc:
             # 报类型名和原文：单纯「转 Word 失败」没法排查，
             # 而这几种失败（文件被占用、磁盘满、docx 组件缺失）表现完全不同
             return False, i18n.fmt("转 Word 失败（{e}）",
                                    e=f"{type(exc).__name__}: {exc}")
         mb = os.path.getsize(docx_path) / 1048576.0
+        # 文档模式转出来只有几十 KB（没有底图），按 MB 格式化会显示成 0.0 MB，
+        # 看着像「什么都没生成」。不满 1 MB 就报 KB。
+        size_txt = (f"{mb:.1f} MB" if mb >= 1
+                    else f"{max(1, round(mb * 1024))} KB")
+        if mode == "doc":
+            return True, i18n.fmt(
+                "已导出 {f}：{n} 页、{t} 个表格、{sz}（按文档转，能加行改列）",
+                f=os.path.basename(docx_path), n=info["pages"],
+                t=info["tables"], sz=size_txt)
         return True, i18n.fmt(
-            "已导出 {f}：{n} 页、{b} 个可编辑文本框、{mb:.1f} MB",
+            "已导出 {f}：{n} 页、{b} 个可编辑文本框、{sz}",
             f=os.path.basename(docx_path), n=info["pages"],
-            b=info["boxes"], mb=mb)
+            b=info["boxes"], sz=size_txt)
 
-    def _word_worker(self, jobs):
+    def _word_worker(self, jobs, modes=None):
         """按钮点下去之后的批处理。跑在工作线程，进度用消息送回主线程"""
+        from core import word_doc
         done = 0
+        used_doc = False
         for i, (pdf, dx) in enumerate(jobs, 1):
-            self.msg_q.put(("log", (i18n.fmt("转 Word（{i}/{n}）：{f}",
-                                             i=i, n=len(jobs),
-                                             f=os.path.basename(pdf)), "accent")))
-            ok, msg = self._export_one(pdf, dx)
+            mode = (modes or {}).get(pdf)
+            if mode is None:
+                mode = word_doc.detect_mode(pdf)
+            self.msg_q.put(("log", (i18n.fmt(
+                "转 Word（{i}/{n}）：{f} · {m}",
+                i=i, n=len(jobs), f=os.path.basename(pdf),
+                m=T("按文档转") if mode == "doc" else T("按图纸转")), "accent")))
+            ok, msg = self._export_one(pdf, dx, mode)
             if ok:
                 done += 1
+                used_doc = used_doc or mode == "doc"
                 self.msg_q.put(("log", ("   " + msg, "ok")))
             else:
                 self.msg_q.put(("log", ("   " + msg, "err")))
@@ -2432,7 +2461,10 @@ class App(GlassWindow):
             # 这句必须说。用户看到「可以编辑」会以为整页都能改，
             # 结果去点尺寸数字点不动，会当成 bug 报回来。
             self.msg_q.put(("log", (T("线条和转曲的尺寸数字是底图，改不动；"
-                                      "对外交付请用 PDF。"), "dim")))
+                                      "对外交付请用 PDF。")
+                                    if not used_doc else
+                                    T("按文档转出来的目标是接着编：表格能加行改列，"
+                                      "版式会重排，跟原文不会一模一样。"), "dim")))
         self.msg_q.put(("worddone", (done, len(jobs))))
 
     def _export_word(self):
@@ -2443,11 +2475,30 @@ class App(GlassWindow):
         if not jobs:
             self._say(T("还没有可转的文件。先翻译，翻完再点这里。"), "warn")
             return
+
+        # 有文档就跟用户确认一次：文档和图纸要的转法正好相反，
+        # 自动判断猜错一次，用户拿到的就是不能编的图。
+        # 图纸不弹窗 —— 那是绝大多数情况，不该每次都被问一句。
+        from core import word_doc
+        modes = {}
+        for p, _d in jobs:
+            modes[p] = word_doc.detect_mode(p)
+        n_doc = sum(1 for m in modes.values() if m == "doc")
+        if n_doc:
+            from tkinter import messagebox
+            ask = i18n.fmt(
+                "其中 {n} 份看起来是文档（有整页表格）。\n\n"
+                "是：按文档转 —— 表格还原成 Word 表格，能加行改列，版式会重排。\n"
+                "否：按图纸转 —— 保持版式，但整页是一张图加浮字，不能加行。",
+                n=n_doc)
+            if not messagebox.askyesno(T("转成哪种 Word？"), ask, parent=self.win):
+                modes = {p: "drawing" for p in modes}
+
         self.busy = True
         self.btn.set_enabled(False)
         self.btn_word.set_enabled(False)
         self.btn_word.set_text(T("转换中…"))
-        threading.Thread(target=self._word_worker, args=(jobs,),
+        threading.Thread(target=self._word_worker, args=(jobs, modes),
                          daemon=True).start()
 
     # ----------------------------- 日志 -----------------------------
@@ -2881,6 +2932,8 @@ class App(GlassWindow):
                     if self._word_auto():
                         self.msg_q.put(("log", (T("   顺带导出一份 Word"
                                                   "（设置里开了自动导出）"), "dim")))
+                        # 自动那条路不弹窗（用户不在，没人回答），
+                        # 模式交给 detect_mode 自己定
                         w_ok, w_note = self._export_one(out_path, plan["word"])
                         self.msg_q.put(("log", ("   " + w_note,
                                                 "ok" if w_ok else "err")))
@@ -3694,6 +3747,61 @@ def _selftest():
                   f"用时 {info.get('seconds', 0)}s")
         except Exception as exc:
             check(T("转 Word 出得了可编辑文件"), False,
+                  f"{type(exc).__name__}: {exc}")
+        finally:
+            shutil.rmtree(wdir, ignore_errors=True)
+
+        # 文档模式：造一份带整页表格的 PDF，看能不能还原成真表格。
+        # 这项要保住的是「表格能加行改列」—— 真表格在 docx 里就是 w:tbl，
+        # 不能用文本框拼，否则客户在 Word 里加不了行。
+        wdir = tempfile.mkdtemp(prefix="pdftr_word_doc_")
+        try:
+            from core import word_doc
+            spdf = os.path.join(wdir, "d.pdf")
+            dx = pymupdf.open()
+            pg = dx.new_page(width=595, height=842)
+            # 画一张 3 列 6 行的完整网格，占页面 60%。
+            # 线条必须画全：只画外框和几条内线时，表格识别会只框住表的左半边，
+            # 占比算出来偏低，模式判断会误判成图纸（试过，0.125 对 0.20）。
+            x0, y0, x1, y1 = 50, 90, 545, 700
+            n_row, n_col = 6, 3
+            rh = (y1 - y0) / n_row
+            cw = (x1 - x0) / n_col
+            for r in range(n_row + 1):
+                pg.draw_line((x0, y0 + r * rh), (x1, y0 + r * rh),
+                             color=(0, 0, 0), width=0.7)
+            for c in range(n_col + 1):
+                pg.draw_line((x0 + c * cw, y0), (x0 + c * cw, y1),
+                             color=(0, 0, 0), width=0.7)
+            cells = [("Feature", "Requirement", "Note"),
+                     ("Material", "Q235B", "hot rolled"),
+                     ("Thickness", "15.88 mm", "tolerance 0.5"),
+                     ("Finish", "black", ""),
+                     ("Holes", "8 x D16", "through"),
+                     ("Weight", "18.14 kg", "approx")]
+            for r, row in enumerate(cells):
+                yy = y0 + r * rh + rh * 0.65
+                for c, val in enumerate(row):
+                    if val:
+                        pg.insert_text((x0 + c * cw + 8, yy), val, fontsize=11)
+            dx.save(spdf)
+            dx.close()
+            mode = word_doc.detect_mode(spdf)
+            out = os.path.join(wdir, "d.docx")
+            info = word_doc.export_pdf_doc(spdf, out)
+            ok_tbl = info.get("tables", 0) >= 1
+            # 再读回来确认 cell 里真有字（写到 w:tbl 里才算数）
+            from docx import Document as _D
+            dd = _D(out) if os.path.exists(out) else None
+            texts = []
+            if dd is not None and dd.tables:
+                texts = [c.text.strip() for c in dd.tables[0].rows[0].cells]
+            check(T("文档模式转出真表格"),
+                  ok_tbl and any("Feature" in x for x in texts),
+                  f"{info.get('tables', 0)} 个表 · 首行 {texts} · "
+                  f"判为{'文档' if mode == 'doc' else '图纸'}")
+        except Exception as exc:
+            check(T("文档模式转出真表格"), False,
                   f"{type(exc).__name__}: {exc}")
         finally:
             shutil.rmtree(wdir, ignore_errors=True)
