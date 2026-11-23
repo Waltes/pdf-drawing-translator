@@ -113,3 +113,7 @@ _vert/
 
 # 斜排角度探测的中间结果（脚本本身进仓库，抽出来的候选清单不进）
 _slant_probe.json
+
+# 转 Word 的验收产物（_word_check.py 生成，每跑一次几十兆）
+_word/
+_probe_word/

@@ -45,6 +45,7 @@ _DEFAULT = {
     "industry_en": "",
     "strict_layout": "",
     "uppercase": "",
+    "word_export": "",
 }
 
 _FILENAME = "edition.json"
@@ -253,6 +254,20 @@ def upper_case():
         通用版的行为不被客户的特殊要求绑住，定制版也不被通用版的默认值拖回来。
     """
     return _CFG["uppercase"].strip().lower() in ("1", "true", "yes", "on")
+
+
+def word_export():
+    """
+    是否带「转 Word」功能。开关在 editions/<id>.json 的 word_export。
+
+    为什么按发行版分而不是全都有：
+        这个功能是为定制版那个客户加的 —— 他要把译文发回自己公司改字，
+        而对方只认 Word。通用版的用户是「把图纸翻成英文就发出去」，
+        多一个按钮就多一次「这是干什么的」的解释成本，还要多担一份
+        python-docx 打包体积和 OOXML 兼容性的风险。
+        代码只有一套，开不开由配置说话，不 fork。
+    """
+    return _CFG["word_export"].strip().lower() in ("1", "true", "yes", "on")
 
 
 def strict_layout():

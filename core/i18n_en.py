@@ -19,6 +19,7 @@ EN = {
     "【未译清单】": "[Untranslated] ",
     "【预览】": "[Preview] ",
     "【数据校验清单】": "[Data check] ",
+    "【Word】": "[Word] ",
     "_数据校验清单.txt": "_data-check.txt",
     "{name} 未译条目（共 {n} 条）": "{name} — untranslated items ({n})",
     "下面这些位置保留原文，没有译出。\n多为纯代号、人名、特殊符号或中英混排，硬翻反而毁图纸。\n\n":
@@ -371,6 +372,33 @@ EN = {
     "柔和提示音": "Soft",
     "系统提示音": "System",
     "不响": "Silent",
+    # ---- Word 导出 ----
+    "Word 导出": "Word export",
+    "翻完之后是否顺便出一份可编辑的 Word":
+        "also produce an editable Word file after translating",
+    "导出时机": "When",
+    "手动：翻完点按钮": "Manual — click the button",
+    "自动：每次翻完都导出": "Automatic — every run",
+    "转 Word": "To Word",
+    "转换中…": "Converting…",
+    "还没有可转的文件。先翻译，翻完再点这里。":
+        "Nothing to convert yet. Translate first, then click here.",
+    "找不到译文：{f}": "Translated file not found: {f}",
+    "转 Word 失败（{e}）": "Word export failed ({e})",
+    "已导出 {f}：{n} 页、{b} 个可编辑文本框、{mb:.1f} MB":
+        "Exported {f}: {n} page(s), {b} editable text boxes, {mb:.1f} MB",
+    "转 Word（{i}/{n}）：{f}": "To Word ({i}/{n}): {f}",
+    "Word 导出：成功 {a} 份，失败 {b} 份。":
+        "Word export: {a} succeeded, {b} failed.",
+    "线条和转曲的尺寸数字是底图，改不动；对外交付请用 PDF。":
+        "Lines and outlined dimension figures stay as a background image and "
+        "cannot be edited; deliver the PDF externally.",
+    "   顺带导出一份 Word（设置里开了自动导出）":
+        "   also exporting a Word file (automatic export is on)",
+    "要拿去做二次编辑（改字、发给别人改图）就点右边的「转 Word」，"
+    "会另存一份文字可直接修改的 docx。":
+        "To edit the text afterwards, click “To Word” on the right — it saves a "
+        "docx whose text can be edited directly.",
     "预览": "Preview",
     "选配色和字号时会跟着变": "follows the theme and font size",
     "把 PDF 图纸拖到这里\n翻译后文字位置保持原样，只换文字不换版式":

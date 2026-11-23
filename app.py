@@ -285,6 +285,9 @@ try:
     from core import i18n
     from core import image_text
     from core import typography
+    # 发行版标识（哪一版、带不带某个功能）要整界面都能问，
+    # 提在顶部；不必每次在函数里再 import 一遍
+    from core import edition as _edition
     from core.i18n import T
     from core.llm_client import (PRESETS, generic_hint, is_local_url, key_guide,
                                  preset_for, preset_label)
@@ -1164,6 +1167,26 @@ class SettingsDialog:
                            command=lambda v=val: play_sound(v)).pack(
                 side="left", padx=(0, t.px(14)))
 
+        # ---- Word 导出 ----
+        # 放在外观页而不是另开一页：只有一个开关，为它单开一页
+        # 反而让人以为这里有一堆要配的东西。
+        # 默认「手动」—— 多数图纸只要 PDF，多出一份几兆的 docx 只是占地方；
+        # 而一次翻十份、每份都自动生成，用户会在输出目录里看到十份不想要的文件。
+        self.var_word_auto = None
+        if _edition.word_export():
+            section(T("Word 导出"), T("翻完之后是否顺便出一份可编辑的 Word"))
+            f6 = line(T("导出时机"))
+            self.var_word_auto = tk.StringVar(
+                value="1" if (self.cfg.get("export") or {}).get("word_auto") else "0")
+            for label, val in ((T("手动：翻完点按钮"), "0"),
+                               (T("自动：每次翻完都导出"), "1")):
+                tk.Radiobutton(f6, text=label, value=val,
+                               variable=self.var_word_auto,
+                               bg=CARD_BG, fg=TEXT_DIM, activebackground=CARD_BG,
+                               activeforeground=TEXT, selectcolor=CARD_BG_ALT, bd=0,
+                               font=t.font(t.font_size - 1)).pack(
+                    side="left", padx=(0, t.px(14)))
+
         # ---- 预览：颜色 + 字体一次看全 ----
         section(T("预览"), T("选配色和字号时会跟着变"))
         pv = tk.Frame(b, bg=CARD_BG_ALT, highlightthickness=1,
@@ -1426,6 +1449,10 @@ class SettingsDialog:
         cfg = load_config()
         cfg["llm"] = self.llm_cfg
         cfg["ui"] = self.ui_cfg
+        # Word 自动导出开关。只在开关控件存在时才写回去 ——
+        # 通用版没有这个控件，写一个 None 进去会让下次读取抛异常
+        if getattr(self, "var_word_auto", None) is not None:
+            cfg["export"] = {"word_auto": self.var_word_auto.get() == "1"}
         return cfg
 
     # ---------------- 测试连接 / 查询余额 ----------------
@@ -1651,6 +1678,10 @@ class App(GlassWindow):
         self.out_dir = ""
         self.msg_q = queue.Queue()
         self.busy = False
+        # 本轮可转 Word 的文件：[(译文 PDF, 目标 docx)]。
+        # 每轮开始时清空 —— 上一轮的文件还留在这里的话，用户换了目录再点
+        # 「转 Word」会去写上一轮那个文件夹，甚至写进已被删掉的路径。
+        self.word_jobs = []
         self.dlg = None
         self.balance_text = ""
         self.balance_amount = None
@@ -1838,7 +1869,6 @@ class App(GlassWindow):
         # 文档类型：决定用哪一套翻译规则（图纸标注体 vs 一般文体）。
         # 定制版不显示 —— 那个客户只发图纸，给一个能切错的下拉没有意义。
         self.sel_doc = None
-        from core import edition as _edition
         if not _edition.is_custom():
             tk.Label(row2, text=T("文档类型"), bg=CARD_BG, fg=TEXT_DIM,
                      font=t.font(t.font_size - 1)).pack(side="left")
@@ -1870,10 +1900,23 @@ class App(GlassWindow):
                     command=self._pick_outdir).pack(side="right")
 
         # 主按钮 + 进度条
-        self.btn = RoundButton(host, t, T("开始转换"), kind="primary", height=46,
+        # 「转 Word」放在主按钮右边同一行：它主的是同一件事的后半截
+        # （翻译完了再出一个能改字的版本），另起一行会让人以为它是独立功能。
+        # 定制版才有，通用版这行就只有一个居中的主按钮，和改造前一样。
+        self.bar = tk.Frame(host, bg=GLASS_TINT)
+        self.bar.pack(pady=(0, t.px(8)))
+        self.btn = RoundButton(self.bar, t, T("开始转换"), kind="primary", height=46,
                                width=200, font_size=t.font_size + 2,
                                command=self._start)
-        self.btn.pack(pady=(0, t.px(8)))
+        self.btn.pack(side="left")
+        self.btn_word = None
+        if _edition.word_export():
+            self.btn_word = RoundButton(self.bar, t, T("转 Word"), kind="ghost",
+                                        height=46, width=132,
+                                        font_size=t.font_size + 1,
+                                        command=self._export_word)
+            self.btn_word.pack(side="left", padx=(t.px(10), 0))
+            self.btn_word.set_enabled(False)
 
         self.pbar = tk.Canvas(host, height=t.px(5), bg=GLASS_TINT,
                               highlightthickness=0, bd=0)
@@ -2318,6 +2361,83 @@ class App(GlassWindow):
             self.out_dir = d
             self.lbl_out.config(text=d)
 
+    # ----------------------------- 转 Word -----------------------------
+    # 为什么按钮只在翻完之后才可用，而不是「拖进 PDF 就能转」：
+    # 转的是**译文** PDF（中文已经换掉了、单位已经换算过了），
+    # 拿原文去转只会得到一份「能改字的原图」。与其让用户点了才发现不对，
+    # 不如先让他把这一轮的翻译跑完。
+
+    def _word_auto(self):
+        """设置里勾了「翻译完自动导出」就返回真。配置坏了当没勾"""
+        try:
+            return bool((self.cfg.get("export") or {}).get("word_auto"))
+        except Exception:
+            return False
+
+    def _export_one(self, pdf_path, docx_path):
+        """
+        转一份，返回 (是否成功, 说明)。在工作线程里调用。
+
+        单独抽出来是为了让「按钮」和「自动」两条路共用同一段逻辑 ——
+        两份实现早晚会分叉，比如一边改了 dpi、另一边没改，
+        用户会发现同一次翻译里手转的和自动转的不一样。
+        """
+        from core import word_export
+        name = os.path.basename(pdf_path)
+        if not os.path.exists(pdf_path):
+            return False, i18n.fmt("找不到译文：{f}", f=name)
+        try:
+            info = word_export.export_pdf(
+                pdf_path, docx_path, dpi=word_export.DPI_DEFAULT,
+                # 进度只推进度条，不往日志里写：一页一行会把已有的翻译日志
+                # 冲得看不见，而转 Word 只要看「有没有出文件」就够了
+                progress=lambda d, t, m: self.msg_q.put(("progress", (d, t))))
+        except Exception as exc:
+            # 报类型名和原文：单纯「转 Word 失败」没法排查，
+            # 而这几种失败（文件被占用、磁盘满、docx 组件缺失）表现完全不同
+            return False, i18n.fmt("转 Word 失败（{e}）",
+                                   e=f"{type(exc).__name__}: {exc}")
+        mb = os.path.getsize(docx_path) / 1048576.0
+        return True, i18n.fmt(
+            "已导出 {f}：{n} 页、{b} 个可编辑文本框、{mb:.1f} MB",
+            f=os.path.basename(docx_path), n=info["pages"],
+            b=info["boxes"], mb=mb)
+
+    def _word_worker(self, jobs):
+        """按钮点下去之后的批处理。跑在工作线程，进度用消息送回主线程"""
+        done = 0
+        for i, (pdf, dx) in enumerate(jobs, 1):
+            self.msg_q.put(("log", (i18n.fmt("转 Word（{i}/{n}）：{f}",
+                                             i=i, n=len(jobs),
+                                             f=os.path.basename(pdf)), "accent")))
+            ok, msg = self._export_one(pdf, dx)
+            if ok:
+                done += 1
+                self.msg_q.put(("log", ("   " + msg, "ok")))
+            else:
+                self.msg_q.put(("log", ("   " + msg, "err")))
+        if done:
+            # 这句必须说。用户看到「可以编辑」会以为整页都能改，
+            # 结果去点尺寸数字点不动，会当成 bug 报回来。
+            self.msg_q.put(("log", (T("线条和转曲的尺寸数字是底图，改不动；"
+                                      "对外交付请用 PDF。"), "dim")))
+        self.msg_q.put(("worddone", (done, len(jobs))))
+
+    def _export_word(self):
+        """「转 Word」按钮：把这一轮已经翻好的文件各出一份 docx"""
+        if self.busy:
+            return
+        jobs = [(p, d) for p, d in self.word_jobs if os.path.exists(p)]
+        if not jobs:
+            self._say(T("还没有可转的文件。先翻译，翻完再点这里。"), "warn")
+            return
+        self.busy = True
+        self.btn.set_enabled(False)
+        self.btn_word.set_enabled(False)
+        self.btn_word.set_text(T("转换中…"))
+        threading.Thread(target=self._word_worker, args=(jobs,),
+                         daemon=True).start()
+
     # ----------------------------- 日志 -----------------------------
     def _say(self, text, tag="dim"):
         self.log.config(state="normal")
@@ -2343,6 +2463,24 @@ class App(GlassWindow):
                     # 工作线程报告「这份翻完了」。改列表和重画界面必须在主线程，
                     # Tk 控件不是线程安全的
                     self._dequeue(payload)
+                elif kind == "wordjob":
+                    # 这份的译文出来了，登记成「可转 Word」。
+                    # 只登记不转：多数图纸要的是 PDF，多出一份几兆的 docx
+                    # 只是占地方（要不要每次都出，见设置里的自动开关）
+                    if self.btn_word is not None and payload not in self.word_jobs:
+                        self.word_jobs.append(payload)
+                        self.btn_word.set_enabled(not self.busy)
+                elif kind == "worddone":
+                    ok, total = payload
+                    self.busy = False
+                    self.btn.set_enabled(True)
+                    if self.btn_word is not None:
+                        self.btn_word.set_text(T("转 Word"))
+                        self.btn_word.set_enabled(bool(self.word_jobs))
+                    self.set_progress(0, 1)
+                    if ok < total:
+                        self._say(i18n.fmt("Word 导出：成功 {a} 份，失败 {b} 份。",
+                                           a=ok, b=total - ok), "warn")
                 elif kind == "strip":
                     self.refresh_strip()
                 elif kind == "ask":
@@ -2375,6 +2513,10 @@ class App(GlassWindow):
         self.busy = True
         self.btn.set_enabled(False)
         self.btn.set_text(T("转换中，请稍候…"))
+        # 新一轮开始，上一轮登记的可转文件作废（路径可能已经换了目录）
+        self.word_jobs = []
+        if self.btn_word is not None:
+            self.btn_word.set_enabled(False)
         self.log.config(state="normal")
         self.log.delete("1.0", "end")
         self.log.config(state="disabled")
@@ -2719,6 +2861,17 @@ class App(GlassWindow):
                                      f=os.path.basename(check_file)), "warn")))
 
                 folders.append(folder)
+                # ---- Word 版：先登记，设置里开了自动就当场转一份 ----
+                # 登记一定要做，否则用户翻完点「转 Word」时按钮还是灰的，
+                # 只能重翻一遍才能拿到 docx。
+                if _edition.word_export():
+                    self.msg_q.put(("wordjob", (out_path, plan["word"])))
+                    if self._word_auto():
+                        self.msg_q.put(("log", (T("   顺带导出一份 Word"
+                                                  "（设置里开了自动导出）"), "dim")))
+                        w_ok, w_note = self._export_one(out_path, plan["word"])
+                        self.msg_q.put(("log", ("   " + w_note,
+                                                "ok" if w_ok else "err")))
                 # 这一份翻完了，从「待翻译」里划掉。
                 # 留着不出大事却会出事：下次再点开始，它会先翻这份旧的 ——
                 # 客户拖入新图纸、点了开始、日志里跑的却是上一份，就是这么来的。
@@ -2805,6 +2958,9 @@ class App(GlassWindow):
             "untranslated": os.path.join(folder, f"{T('【未译清单】')}{base}.txt"),
             "preview": os.path.join(folder, f"{T('【预览】')}{base}.png"),
             "check": os.path.join(folder, f"{T('【数据校验清单】')}{base}.txt"),
+            # Word 版不是每次都要，所以先不生成，只把位置算好；
+            # 用户点「转 Word」时才往这个路径写（见 _export_word）
+            "word": os.path.join(folder, f"{T('【Word】')}{base}.docx"),
         }
 
     def _finish(self, folders, mark_skip=None, outline=None):
@@ -2870,6 +3026,12 @@ class App(GlassWindow):
         # 加工。放在日志末尾而不是弹窗：弹窗会被顺手点掉，日志行留下来，
         # 用户三天后回头翻记录时还看得见。
         self._say("", "dim")
+        # Word 版：这一轮能转就提示一句去哪点。
+        # 不提示的话按钮虽然在，但用户不知道它是给「翻完之后」用的，
+        # 会当成又一个「开始转换」。
+        if _edition.word_export() and self.word_jobs and not self._word_auto():
+            self._say(T("要拿去做二次编辑（改字、发给别人改图）就点右边的「转 Word」，"
+                        "会另存一份文字可直接修改的 docx。"), "dim")
         # 符号和文字之间刻意不留空格：Tk 的 word 折行会把这个空格当断点，
         # 而后面整段中文被当成一个超长单词，结果是 ⚠ 独占一行、正文从下一行
         # 顶格开始，看着像排版坏了。紧贴写反而稳定。

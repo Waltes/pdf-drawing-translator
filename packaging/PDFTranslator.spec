@@ -121,6 +121,15 @@ _OCR_DEPS = [
 # shapely 的几何运算依赖包内的库文件，缺了会在导入时找不到 dll
 datas += collect_data_files("shapely")
 
+# ---------------------------------------------------------------- python-docx
+# docx 包里带一个 templates/default.docx —— Document() 新建文档时拿它当母版。
+# 它不是 .py 文件，静态分析看不见，必须用 collect_data_files 原样铺出去。
+# 漏掉的表现：程序一切正常，点「转 Word」立刻抛 PackageNotFoundError，
+# 而报错文字里提到的是模板路径，看不出是打包漏了东西。
+# lxml 是 docx 的底层 XML 库，属于 C 扩展，同样显式声明。
+datas += collect_data_files("docx")
+_DOCX_DEPS = ["docx", "lxml", "lxml.etree", "lxml._elementpath"]
+
 a = Analysis(
     [os.path.join(ROOT, "app.py")],
     pathex=[ROOT],
@@ -129,7 +138,8 @@ a = Analysis(
     # tkinterdnd2 靠数据文件里的 tkdnd 才认得出拖拽，必须显式声明
     # core.i18n_en 是在 T() 里按需导入的（英文界面才加载），静态分析不一定能
     # 顺着这条路径找到它 —— 漏掉的话中文界面一切正常、切成英文就崩，最难查
-    hiddenimports=["tkinterdnd2", "core.i18n_en"] + _ocr_hidden + _OCR_DEPS,
+    hiddenimports=["tkinterdnd2", "core.i18n_en", "core.word_export"]
+    + _ocr_hidden + _OCR_DEPS + _DOCX_DEPS,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
