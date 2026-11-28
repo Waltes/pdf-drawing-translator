@@ -2734,6 +2734,17 @@ class App(GlassWindow):
                                        # 文档类型：决定图片层 OCR 用哪套术语库、
                                        # 以及要不要做长度统一（米→毫米）
                                        doc_type=self.translator.doc_type)
+
+                # ---- 译文一写出来就登记「可转 Word」 ----
+                # 登记必须紧贴 process_pdf：后面还有计量校验、复核摘要、标注版、
+                # 预览图十几步收尾，任一步抛异常都会跳出整个循环（外层只有一个
+                # except），那时 PDF 明明已经在磁盘上，按钮却不会亮 —— 用户只能
+                # 重翻一遍。原先登记放在这些步骤之后，就有这个窗口。
+                # 只登记不转换：多数图纸要的是 PDF，多出一份几兆的 docx 只是
+                # 占地方（要不要每次都出，见设置里的自动开关）。
+                if _edition.word_export():
+                    self.msg_q.put(("wordjob", (out_path, plan["word"])))
+
                 # 复核还有没解决的问题：v1.0.9 起**不再拦文件**，文件照常生成，
                 # 这里把清单完整打出来，让用户知道哪几处要自己看。
                 # 早先的做法是「不过就不出文件」，实际用下来很糟 ——
@@ -2932,19 +2943,17 @@ class App(GlassWindow):
                                      f=os.path.basename(check_file)), "warn")))
 
                 folders.append(folder)
-                # ---- Word 版：先登记，设置里开了自动就当场转一份 ----
-                # 登记一定要做，否则用户翻完点「转 Word」时按钮还是灰的，
-                # 只能重翻一遍才能拿到 docx。
-                if _edition.word_export():
-                    self.msg_q.put(("wordjob", (out_path, plan["word"])))
-                    if self._word_auto():
-                        self.msg_q.put(("log", (T("   顺带导出一份 Word"
-                                                  "（设置里开了自动导出）"), "dim")))
-                        # 自动那条路不弹窗（用户不在，没人回答），
-                        # 模式交给 detect_mode 自己定
-                        w_ok, w_note = self._export_one(out_path, plan["word"])
-                        self.msg_q.put(("log", ("   " + w_note,
-                                                "ok" if w_ok else "err")))
+                # ---- Word 版：设置里开了自动就当场转一份 ----
+                # 登记不在这里 —— 译文写出来那一刻就登记过了（见 process_pdf
+                # 之后），放在这一串收尾的末尾会让中途异常吃掉一整次翻译。
+                if _edition.word_export() and self._word_auto():
+                    self.msg_q.put(("log", (T("   顺带导出一份 Word"
+                                              "（设置里开了自动导出）"), "dim")))
+                    # 自动那条路不弹窗（用户不在，没人回答），
+                    # 模式交给 detect_mode 自己定
+                    w_ok, w_note = self._export_one(out_path, plan["word"])
+                    self.msg_q.put(("log", ("   " + w_note,
+                                            "ok" if w_ok else "err")))
                 # 这一份翻完了，从「待翻译」里划掉。
                 # 留着不出大事却会出事：下次再点开始，它会先翻这份旧的 ——
                 # 客户拖入新图纸、点了开始、日志里跑的却是上一份，就是这么来的。
