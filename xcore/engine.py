@@ -1,0 +1,511 @@
+"""
+读表 → 判定 → 翻 → 写回（第一版主流程）。
+
+设计边界（见 docs/保真实测/保真实测报告.md）：
+- 只改「该翻的字符串格」的值，不碰样式、列宽、行高、合并、公式、批注、验证、
+  条件格式。openpyxl 另存会原样保留这些，实测三份真实文件逐项 0 差异。
+- 不插硬换行、不算列宽字号（报告第九、十节）。译文里内核带回来的换行只规整
+  成空格，超宽的格在清单里标风险，交人复核。
+- 公式的缓存结果 openpyxl 会在另存时清空，这里加 fullCalcOnLoad 让 Excel 打开
+  时重算；预览器/导入系统/program 读取仍拿不到缓存值，写进交付说明。
+- 格内局部格式（红字/加粗）第一版不重建，只检测并在交付说明里点名。
+- 2026-11-29 口径：本地优先翻译（缓存/词典能解决的不上传，解决不了的才走
+  云端 AI，通道顺序由内核 Translator 决定，这里不干预），结果回到本地做
+  「制作」——所有非公制单位一律换算成公制，符号统一 KG / MM / N（xcore/units.py）。
+  公制内部不折算（5cm → 5CM，不是 50MM）：只要是公制就保持原数值。
+  不送翻的格（中文备注、型号、规格串）照样在本地换算，公式格除外。
+- 未实测或已知会丢的 OOXML 部件（图表、形状、宏、透视表等）一律拒收，
+  不许静默丢东西。PNG 图片实测不丢，放行。
+
+翻译内核不复制：translator 默认走 xcore/bridge.py 复用 PDF 项目那份。
+测试和生产都可以注入一个兼容 translate_many 的对象，不联接口也能跑全流程。
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+import re
+import sys
+import zipfile
+from dataclasses import dataclass, field
+
+from openpyxl import load_workbook
+
+from . import bridge, fit, guard, units
+
+# 清单列名。用 utf-8-sig 写，Excel 双击打开不乱码。
+# 「显示处理」记录为保证译文显示完整而做的版式调整，改动可逐格追溯。
+CSV_FIELDS = ["工作表", "单元格", "原文", "处理结果", "原因", "单位换算",
+              "备注", "显示处理"]
+
+# 这些部件在保真实测里没有真实样本，或 openpyxl 已知会丢/重写。
+# 命中即拒收，理由用中文写给最终用户看，不暴露部件路径。
+_UNVERIFIED_PARTS = [
+    ("原生图表", "xl/charts/"),
+    ("宏 / VBA", "xl/vbaproject"),
+    ("ActiveX 控件", "xl/activex"),
+    ("窗体控件", "xl/ctrlprops"),
+    ("数据透视表", "pivot"),
+    ("切片器", "slicer"),
+    ("外部链接", "externallink"),
+    ("数据连接", "connections.xml"),
+    ("查询表", "querytable"),
+    ("智能表格", "xl/tables/"),
+    ("嵌入对象", "xl/embeddings/"),
+    ("打印设置二进制内容", "printersettings"),
+    ("自定义 XML", "customxml"),
+    ("线程批注", "threadedcomments"),
+]
+
+# 绘图部件里除了图片之外的对象。命名空间前缀可能是 xdr / c / 空，
+# 用可选前缀匹配；\b 防止把 spPr、graphicFrameLocks 这类属性标签误判成对象。
+_DRAWING_OBJECT = re.compile(r"<(?:\w+:)?(?:sp|graphicFrame|cxnSp|grpSp)\b")
+_SHARED_STRINGS = re.compile(r"xl/sharedstrings.*\.xml$", re.I)
+_WORKSHEET_XML = re.compile(r"xl/worksheets/sheet\d+\.xml$", re.I)
+_DRAWING_XML = re.compile(r"xl/drawings/drawing\d+\.xml$", re.I)
+_RICH_RUN = re.compile(rb"<(?:\w+:)?r[ >]")
+_INLINE_RICH_RUN = re.compile(rb"<(?:\w+:)?is>\s*<(?:\w+:)?r[ >]")
+
+
+class RejectedFile(Exception):
+    """文件含当前版本不保证保真的内容，已停止处理。消息可直接给用户看。"""
+
+
+@dataclass
+class Report:
+    """一次处理的产出与统计。rows 是清单行，notes 是整份文件的交付提示。"""
+    source: str
+    direction: str
+    output: str = ""
+    report_csv: str = ""
+    total: int = 0
+    translated: int = 0
+    skipped: int = 0
+    failed: int = 0
+    converted: int = 0      # 真正做了英制→公制换算的格数
+    symbols: int = 0        # 只统一了单位符号、数值没动的格数
+    rows: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+
+
+def inspect_package(path):
+    """
+    只读扫一遍 xlsx 的 zip 部件，返回预检结果。
+
+    不修改文件、不加载工作簿。返回 dict：
+        exists / ext / flags / reject / rich_text_items / sheets
+    reject 是中文原因列表，非空就应当拒收（除非调用方显式 allow_unverified）。
+    富文本只统计段数用于提示，不用于判定：第一版不重建局部格式。
+    """
+    info = {
+        "exists": os.path.isfile(path),
+        "ext": os.path.splitext(path)[1].lower(),
+        "flags": [],
+        "reject": [],
+        "rich_text_items": 0,
+        "sheets": 0,
+    }
+    if not info["exists"]:
+        info["reject"].append("找不到这个文件")
+        return info
+    # 第一版只收 .xlsx：.xlsm 带宏、.xls 是老二进制格式，openpyxl 都不处理。
+    if info["ext"] != ".xlsx":
+        info["reject"].append("当前版本只处理 .xlsx 文件（.xls / .xlsm 暂不支持）")
+        return info
+    try:
+        zf = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        info["reject"].append("文件不是有效的 Excel 工作簿")
+        return info
+
+    with zf:
+        names = zf.namelist()
+        lower = [n.lower() for n in names]
+        info["sheets"] = sum(1 for n in lower if _WORKSHEET_XML.match(n))
+
+        for label, needle in _UNVERIFIED_PARTS:
+            if any(needle in n for n in lower):
+                info["reject"].append(label)
+
+        # drawing 里若只有 <pic>（图片）就放行；出现形状/文本框/图表框才拒收。
+        # 保真实测覆盖的是 PNG 图片，形状与图表没有真实样本，不能写成「保真通过」。
+        for n in names:
+            if not _DRAWING_XML.match(n):
+                continue
+            body = zf.read(n).decode("utf-8", "ignore")
+            if _DRAWING_OBJECT.search(body):
+                info["reject"].append("形状 / 文本框 / 图表框")
+                break
+
+        # 图片实测不丢，只记一条提示（openpyxl 会把共用图重复嵌入，文件会变大）。
+        if any(n.lower().startswith("xl/media/") for n in names):
+            info["flags"].append("image")
+
+        # 富文本段：sharedStrings 里的 <r>，以及工作表 inlineStr 里的 <is><r>。
+        for n in names:
+            low = n.lower()
+            if _SHARED_STRINGS.match(low):
+                info["rich_text_items"] += len(_RICH_RUN.findall(zf.read(n)))
+            if _WORKSHEET_XML.match(low):
+                info["rich_text_items"] += len(_INLINE_RICH_RUN.findall(zf.read(n)))
+    return info
+
+
+def _clean_translation(raw, original):
+    """
+    规整内核返回的译文。返回 (译文或 None, 备注)。
+
+    内核 translate_many 有两条容易踩的约定：失败时返回空串（不是原文），
+    以及「原样退回且原文有实词」也会被清空。这两种都必须当失败处理，
+    保留原文并进清单，绝不能把空串写进单元格。
+    另外第十节定了「不插硬换行」：内核译文里带 \n 的，规整成空格并记备注。
+    """
+    note = ""
+    if raw is None:
+        return None, note
+    text = str(raw)
+    if "\n" in text or "\r" in text:
+        text = re.sub(r"[\r\n]+", " ", text)
+        note = "译文自带换行已规整为空格（不插硬换行）"
+    text = text.strip()
+    if not text or text == str(original).strip():
+        return None, note
+    return text, note
+
+
+def _default_translator(config, direction):
+    """
+    从 PDF 项目内核拿一个 Translator，不复制任何内核代码。
+
+    关键点：Translator(config) 拿到残缺 config 时**不会**补默认值（源码里是
+    `config or load_config()`），直接传 {"translate": ...} 会把 API key 等
+    配置丢光。所以这里先取完整的 load_config()，只改方向与文档类型。
+    doc_type 必须是 'general'（报价单/BOM 属于文档类）；bridge.py 注释里
+    写的 'document' 不是合法值，内核会静默折回 'drawing'，这条要交给 PDF 侧改。
+
+    这里只覆盖 doc_type / src / dst / units 四项。Walter 2026-11-29 定的
+    「本地优先」由内核 _translate_inner 自己决定，禁止在此加入 force_cloud
+    之类的强制联网键，也禁止关掉缓存或词典。
+    """
+    core_translate = bridge.core_module("translate")
+    cfg = config if config is not None else core_translate.load_config()
+    tr = cfg.setdefault("translate", {})
+    tr["doc_type"] = core_translate.DOC_GENERAL
+    tr["src"] = guard.src_lang(direction)
+    tr["dst"] = "zh" if direction == guard.EN2ZH else "en"
+    # 口径固定公制：云端提示词、词典通道、出口正则三处必须同一套规则。
+    # 共用配置里若被改成 imperial / keep，Excel 侧也不跟，一律换成公制。
+    tr["units"] = core_translate.UNIT_METRIC
+    return bridge.get_translator(cfg)
+
+
+def _row(sheet_title, cell, result, reason="", note="", display="", original=None,
+         unit_kind=units.NONE, unit_before="", unit_after=""):
+    """
+    组装一行清单。原文要在写回之前取，否则已翻译格记到的是译文。
+
+    单位换算是改了数字的高风险动作，必须在清单里留下「原文 → 结果」，
+    否则客户发现 11.5 lbs 变成 5.22KG 时无从追溯。
+    """
+    label = units.kind_label(unit_kind)
+    if label and unit_before != unit_after:
+        clip = "单位：%s → %s" % (str(unit_before)[:40], str(unit_after)[:40])
+        note = (note + "；" + clip) if note else clip
+    return {
+        "工作表": sheet_title,
+        "单元格": cell.coordinate,
+        "原文": "" if original is None else str(original),
+        "处理结果": result,
+        "原因": reason,
+        "单位换算": label,
+        "备注": note,
+        "显示处理": display,
+    }
+
+
+def _wider(new_text, old_text):
+    """
+    写回后的文字是否比原件更宽。
+
+    只处理「译文变长」造成的显示不全。原件本来就长的规格串（例如
+    "1360mm L x 1130mm W x 660mm x 70mm" 挤在窄列里）不是翻译造成的，
+    把它们也开换行、抬行高，反而会把整张表的版式无谓改一遍。
+    """
+    return fit.display_width(new_text) > fit.display_width(old_text)
+
+
+def _convert_skipped(ws, cell, verdict, report):
+    """
+    被判定「不许翻」的格，只要含非公制单位或小写公制符号，就在本地换算/规范。
+
+    这是 2026-11-29 口径的关键：中文备注、型号串、数值规格不送翻译器，
+    但里面的 lb / ft / oz 不能留在交付件里。只改数字和单位，不改语言。
+    公式格一律不碰 —— 公式里的字符串是表达式，不是文本。
+
+    返回 (清单行, 变宽后的文本)；文字没变宽时第二个值为 None，表示这格
+    不需要参与后面的「显示完整」处理（原件本来什么样就什么样）。
+    """
+    report.skipped += 1
+    before = cell.value
+    if cell.data_type == "f" or not isinstance(before, str):
+        row = _row(ws.title, cell, "已跳过", verdict.reason, verdict.note,
+                   original=before)
+        report.rows.append(row)
+        return row, None
+
+    res = units.convert(before)
+    if res.kind == units.NONE:
+        row = _row(ws.title, cell, "已跳过", verdict.reason, verdict.note,
+                   original=before)
+        report.rows.append(row)
+        return row, None
+
+    cell.value = res.text
+    if res.kind == units.CONVERTED:
+        report.converted += 1
+        label = "已换算（未翻译）"
+    else:
+        report.symbols += 1
+        label = "已规范单位符号（未翻译）"
+    row = _row(ws.title, cell, label, verdict.reason, verdict.note,
+               original=before, unit_kind=res.kind,
+               unit_before=before, unit_after=res.text)
+    report.rows.append(row)
+    return row, (res.text if _wider(res.text, before) else None)
+
+
+def _rejection_message(reasons):
+    """拒收提示：只说用户该知道的话，不列内部部件路径。"""
+    unique = list(dict.fromkeys(reasons))
+    return ("这份文件含有当前版本不保证原样保留的内容：%s。"
+            "已停止处理，原件未改动。" % "、".join(unique))
+
+
+def translate_workbook(source, *, out_path=None, report_path=None, translator=None,
+                       direction=guard.EN2ZH, config=None, allow_unverified=False,
+                       fit_display=True):
+    """
+    翻译一个 xlsx，返回 Report。
+
+    参数：
+        source            源文件路径（只读，绝不改写）
+        out_path          输出路径，默认同目录「【中文】原名.xlsx」
+        report_path       未翻译清单路径，默认同目录「【未翻译清单】原名.csv」
+        translator        兼容 translate_many 的对象；None 时复用 PDF 项目内核
+        direction         EN2ZH / ZH2EN
+        config            传给内核的完整配置；None 时读内核的 load_config()
+        allow_unverified  命中未验证部件时是否仍继续（默认否，不许静默丢东西）
+        fit_display       译文放不下时自动换行并加高行，保证显示完整（默认开）
+
+    流程：预检 → 加载 → 判定收集 → 批量翻译并写回 → 显示完整处理 → 保存 + 出清单。
+    公式、批注、图片等一个都不主动改，靠 openpyxl 另存原样带过去；
+    唯一会动的版式是 fit_display 命中的那些格（明细写进清单）。
+    """
+    if direction not in guard.DIRECTIONS:
+        raise ValueError("未知翻译方向：%r" % direction)
+    source = os.path.abspath(source)
+    report = Report(source=source, direction=direction)
+
+    # 1. 预检：只认 .xlsx；未验证部件一律拒收，除非调用方明确放行。
+    info = inspect_package(source)
+    if info["reject"]:
+        if not allow_unverified:
+            raise RejectedFile(_rejection_message(info["reject"]))
+        report.notes.append(
+            "已按要求继续处理，但以下内容未验证、不保证原样保留：%s。"
+            % "、".join(dict.fromkeys(info["reject"])))
+
+    folder = os.path.dirname(source)
+    stem = os.path.splitext(os.path.basename(source))[0]
+    prefix = "【中文】" if direction == guard.EN2ZH else "【英文】"
+    report.output = os.path.abspath(out_path or os.path.join(folder, prefix + stem + ".xlsx"))
+    report.report_csv = os.path.abspath(
+        report_path or os.path.join(folder, "【未翻译清单】" + stem + ".csv"))
+
+    if "image" in info["flags"]:
+        report.notes.append(
+            "文件含图片：实测 openpyxl 3.1.5 能保住图片；共用图片会被重复嵌入，输出文件可能变大。")
+    if info["rich_text_items"]:
+        report.notes.append(
+            "原件含 %d 段格内局部格式（同一格里的红字 / 加粗 / 换字体），另存会被压平，"
+            "请对照清单复核这些格。" % info["rich_text_items"])
+    report.notes.append(
+        "单位口径：%s；所有非公制单位在本地换算，换算过的格在清单「单位换算」列可追溯。"
+        % units.SYMBOL_NOTE)
+
+    # 2. 加载。默认参数：不启用 rich_text（第一版不重建局部格式），
+    #    不启用 keep_vba（.xlsm 已在预检拒收）。
+    wb = load_workbook(source)
+
+    # 3. 逐格判定。只遍历真实存在的单元格（_cells），空白格不进清单——
+    #    S3 那种上百万条行维度的表，把空白格全写进 CSV 会刷屏。
+    #    不送翻的格仍要在本地过一遍单位换算（见 _convert_skipped）。
+    candidates = []
+    touched = []          # 内容被写回过的格，保存前统一做「显示完整」处理
+    formula_count = 0
+    for ws in wb.worksheets:
+        for cell in ws._cells.values():
+            report.total += 1
+            if cell.data_type == "f":
+                formula_count += 1
+            verdict = guard.classify(cell.value, cell.data_type, direction=direction)
+            if verdict.reason == guard.REASON_BLANK:
+                continue
+            if verdict.should_translate:
+                candidates.append((ws, cell))
+            else:
+                row, changed = _convert_skipped(ws, cell, verdict, report)
+                if changed is not None:
+                    touched.append((ws, cell, changed, row))
+
+    # 4. 公式缓存：openpyxl 另存会把 <f> 后的 <v> 清空。这一行让 Excel 打开时
+    #    重算显示金额；预览器 / 导入系统 / data_only 读取仍拿空值，写进提示。
+    if formula_count:
+        wb.calculation.fullCalcOnLoad = True
+        report.notes.append(
+            "原件含 %d 个公式，已设置打开时自动重算；在 Excel 重算前，"
+            "预览器、导入系统或程序读取仍可能拿到空的合计金额。" % formula_count)
+
+    # 5. 批量翻译。候选整批交给内核一次，由它按「缓存 → 词典 → AI → 在线」
+    #    决定每条走哪条通道；Excel 侧不筛本地/云端，也不额外拆批。
+    if candidates:
+        items = [(cell.value, guard.src_lang(direction)) for _ws, cell in candidates]
+        if translator is None:
+            translator = _default_translator(config, direction)
+        try:
+            results = translator.translate_many(items)
+        except Exception as exc:
+            # 整批失败时全部保留原文并进清单，绝不交付一份「看起来翻完了」的半成品。
+            results = None
+            report.notes.append("翻译服务调用失败，本文件所有文字均未改动：%s" % exc)
+        if not results or len(results) != len(items):
+            if results:
+                report.notes.append("翻译服务返回的条数与送翻条数不一致，本文件所有文字均未改动。")
+            results = [""] * len(items)
+
+        for (ws, cell), raw in zip(candidates, results):
+            original = cell.value
+            translated, note = _clean_translation(raw, original)
+            if translated is None:
+                # 翻译失败保留原文，但单位照样要换：不能让交付件里留着 lb / ft。
+                report.failed += 1
+                unit_res = units.convert(original)
+                if unit_res.kind == units.CONVERTED:
+                    report.converted += 1
+                elif unit_res.kind == units.SYMBOLS:
+                    report.symbols += 1
+                cell.value = unit_res.text
+                row = _row(
+                    ws.title, cell, "翻译失败（保留原文）", "翻译服务未返回译文",
+                    note, original=original, unit_kind=unit_res.kind,
+                    unit_before=original, unit_after=unit_res.text)
+                report.rows.append(row)
+                if _wider(unit_res.text, original):
+                    touched.append((ws, cell, unit_res.text, row))
+                continue
+
+            # 「结果返回本地进行制作」：不管这条是本地译的还是云端译的，
+            # 都过同一道兜底换算 + 符号统一。模型可能留着 25 lb，出口必须再过一遍。
+            unit_res = units.convert(translated)
+            final = unit_res.text
+            if unit_res.kind == units.CONVERTED:
+                report.converted += 1
+            elif unit_res.kind == units.SYMBOLS:
+                report.symbols += 1
+
+            # 只赋 value。样式、对齐、行高、列宽、合并留到下一步统一处理，
+            # 因为同一行有多个格要换行时，行高必须取最大的那个。
+            cell.value = final
+            report.translated += 1
+            row = _row(ws.title, cell, "已翻译", "", note, original=original,
+                       unit_kind=unit_res.kind,
+                       unit_before=translated, unit_after=final)
+            report.rows.append(row)
+            if _wider(final, original):
+                touched.append((ws, cell, final, row))
+
+    # 6. 显示完整处理。2026-11-29 口径：中文翻成长英文，列宽不够又没开
+    #    自动换行时，文字左右都会被裁。放不下的格由 fit 开自动换行并按
+    #    折行数给足行高，不改内容、不插硬换行、不拉宽列（改动整列代价更大）。
+    #    按工作表分组一次算完，再把做了什么回填到清单「显示处理」列。
+    if touched:
+        by_sheet = {}
+        for ws, cell, text, row in touched:
+            by_sheet.setdefault(ws, []).append((cell, text, row))
+        adjusted = 0
+        for ws, group in by_sheet.items():
+            actions = fit.apply(ws, [(c, t) for c, t, _r in group],
+                                enabled=fit_display)
+            for cell, _text, row in group:
+                action = actions.get(cell.coordinate)
+                if action:
+                    row["显示处理"] = action
+                    adjusted += 1
+        if adjusted:
+            if fit_display:
+                report.notes.append(
+                    "已对 %d 格自动换行并加高行，保证译文显示完整；"
+                    "这些格的行高与原件不同。" % adjusted)
+            else:
+                report.notes.append(
+                    "有 %d 格译文可能显示不全，已在清单标出，请打开 Excel 复核。"
+                    % adjusted)
+
+    # 7. 保存与清单。原件始终未打开写入。
+    os.makedirs(os.path.dirname(report.output), exist_ok=True)
+    wb.save(report.output)
+    wb.close()
+    _write_csv(report.report_csv, report.rows)
+    return report
+
+
+def _write_csv(path, rows):
+    """写未翻译清单。utf-8-sig 是为了 Excel 双击打开中文不乱码。"""
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main(argv=None):
+    """命令行入口。只给最终用户该看的话，不出现内部模块名或字段代号。"""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="把 Excel 里的文字翻成另一种语言，表格结构、公式和数字不变，"
+                    "译文放不下时自动换行并加高行")
+    parser.add_argument("file", help="要处理的 .xlsx 文件")
+    parser.add_argument("--direction", choices=guard.DIRECTIONS, default=guard.EN2ZH,
+                        help="翻译方向：en2zh（默认，英文翻中文）或 zh2en")
+    parser.add_argument("--out", help="输出文件路径，默认与原文件同目录")
+    parser.add_argument("--force", action="store_true",
+                        help="文件含未验证对象时仍继续处理（不保证原样保留）")
+    parser.add_argument("--no-fit", action="store_true",
+                        help="译文放不下时不调整换行与行高，保持原件版式")
+    args = parser.parse_args(argv)
+
+    try:
+        result = translate_workbook(
+            args.file, out_path=args.out, direction=args.direction,
+            allow_unverified=args.force, fit_display=not args.no_fit)
+    except RejectedFile as exc:
+        print(str(exc))
+        return 2
+    except Exception as exc:
+        print("处理未完成，原件未改动：%s" % exc)
+        return 1
+
+    print("已生成：%s" % result.output)
+    print("复核清单：%s" % result.report_csv)
+    print("翻译 %d 格，按规则跳过 %d 格，未翻成 %d 格；英制换算 %d 格，符号统一 %d 格。"
+          % (result.translated, result.skipped, result.failed,
+             result.converted, result.symbols))
+    for note in result.notes:
+        print("提示：" + note)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

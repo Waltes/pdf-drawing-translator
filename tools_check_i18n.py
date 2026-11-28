@@ -26,7 +26,8 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 def collect_keys():
     """扫描所有源码，返回 {中文原文: [出现位置, ...]}"""
     keys = {}
-    files = [os.path.join(APP_DIR, "app.py")] + \
+    files = [os.path.join(APP_DIR, "app.py"),
+            os.path.join(APP_DIR, "excel_sheet.py")] + \
         sorted(glob.glob(os.path.join(APP_DIR, "core", "*.py")))
     for path in files:
         name = os.path.basename(path)

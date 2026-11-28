@@ -38,15 +38,18 @@ block marked inch will order 38.10 inches, which is twenty-five times the materi
 
 - Text is re-typeset at the original position, angle, colour and size. No vector on the
   sheet moves.
-- Unit conversion in both directions (imperial to metric, metric to imperial), or no
-  conversion at all.
+- Unit conversion to metric (`KG / MM / N`); the desktop window is locked to metric
+  for both worksheets. The conversion engine still supports imperial output for CLI use.
 - A second PDF marks every converted value, so a checker can compare it with the source
   at a glance.
 - The source text is recomputed and compared with the translation. Wrong numbers are
   corrected; doubtful ones are listed for a human.
 - The unit field in the title block is rewritten together with the numbers, with a short
   note naming the original unit.
-- Output language and output units are separate settings.
+- Translation direction is one drop-down shared by both worksheets.
+- A second worksheet translates `.xlsx` workbooks in place: formulas, numbers, model
+  codes and cell formatting stay untouched, non-metric values become `KG / MM / N`,
+  and a per-cell review CSV is written next to the output.
 - Interface available in Chinese and English, switchable at runtime.
 - Three translation channels: local glossary, AI endpoint, free machine translation.
 - Can run entirely offline when pointed at a local model (ollama, LM Studio, vLLM).
@@ -229,6 +232,10 @@ To keep everything on one machine, select the local provider. The only traffic t
 loopback.
 
 ## Unit conversion
+
+The desktop window locks output units to metric for both worksheets. The conversion
+engine itself still supports imperial output (used by the CLI and by older configs);
+the tables below describe that engine, not the drop-downs in the window.
 
 Imperial to metric, recognised forms:
 

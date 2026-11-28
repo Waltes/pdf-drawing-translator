@@ -603,4 +603,36 @@ EN = {
         "Results are limited: font sizes get compressed and some labels may "
         "cover drawing lines.\n\n"
         "The better option is to ask for a PDF re-exported with text as text.",
+    # ---------------- 第二张工作表：Excel 表格翻译 ----------------
+    "Excel 表格翻译": "Excel worksheets",
+    "把 Excel 表格拖到这里": "Drop Excel workbooks here",
+    "支持 .xlsx，表格结构与公式保持不变": "Supports .xlsx; layout and formulas are kept",
+    "选择 Excel 表格": "Select Excel workbooks",
+    "Excel 文件": "Excel files",
+    "复核清单": "Review list",
+    "打开输出文件夹": "Open output folder",
+    "源文件旁": "Next to the source file",
+    "要移除列表里的 {n} 个文件吗？\n只是从列表里拿掉，磁盘上的文件不会被删除。":
+        "Remove {n} file(s) from the list?\nOnly the list changes; nothing is deleted from disk.",
+    "正在转换，等这一轮跑完再切换。":
+        "A conversion is running. Wait until it finishes before switching.",
+    "准备就绪。把 Excel 表格拖进来，或点击上方区域选择文件。":
+        "Ready. Drop Excel workbooks here, or click above to choose files.",
+    "还没有生成译文，先转换一次。": "Nothing has been produced yet. Run a conversion first.",
+    "打不开这个位置：": "Cannot open this location: ",
+    "还没有文件。先拖一份 Excel 表格进来。": "No files yet. Drop an Excel workbook here first.",
+    "表格翻译目前支持中文与英文互译，请先在「翻译方向」里切换。":
+        "Worksheet translation supports Chinese and English only. Change the translation direction first.",
+    "仍然处理": "Process anyway",
+    "原件不会被改动，是否仍然处理？": "The source file will not be changed. Process anyway?",
+    "已停止处理：": "Stopped: ",
+    "   翻译 {t} 格 · 按规则跳过 {s} 格 · 单位换算 {c} 格 · 统一写法 {y} 格":
+        "   translated {t} cells · skipped {s} · converted {c} · normalised {y}",
+    "   已生成：": "   Saved: ",
+    "这份文件处理失败，原件未改动：": "Failed (source file untouched): ",
+    "全部完成：{a} 份成功，共 {b} 份。": "Done: {a} of {b} succeeded.",
+    "请逐处复核译文和单位换算后再使用：机器翻译和自动换算都可能出错，直接拿去做报价、下单或加工可能造成损失。":
+        "Check every translation and unit conversion before use. Machine translation and automatic conversion can be wrong; using them directly for quotes, orders or production may cause loss.",
+    "文档模式转出真表格": "Document mode exports a real table",
+
 }

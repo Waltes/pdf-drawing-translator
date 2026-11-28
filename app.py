@@ -294,6 +294,7 @@ try:
     from core.sound import play as play_sound
     from core.translate import (DATA_DIR, UNIT_IMPERIAL, UNIT_KEEP, UNIT_METRIC,
                                 Translator, load_config, save_config)
+    from excel_sheet import ExcelSheetMixin, PDF_SHEET, XLS_SHEET
     from ui_kit import (BORDER, CARD_BG, CARD_BG_ALT, DEFAULT_PALETTE, ERR,
                         FONT_CHOICES, GLASS_TINT, OK, PALETTES, TEXT, TEXT_DIM,
                         TEXT_FAINT, WARN, Card, GlassWindow, RoundButton, Theme,
@@ -498,6 +499,7 @@ class DropZone(tk.Canvas):
         self.theme = theme
         self._on_click = on_click
         self._hover = False
+        self.mode = PDF_SHEET
         super().__init__(master, bg=CARD_BG, highlightthickness=0, bd=0,
                          height=theme.px(132), cursor="hand2")
         self.bind("<Configure>", lambda e: self.draw())
@@ -546,12 +548,18 @@ class DropZone(tk.Canvas):
         self.create_line(ax - t.px(9), ay + t.px(10), ax + t.px(9), ay + t.px(10),
                          fill=color, width=t.px(2), capstyle="round")
 
-        self.create_text(w // 2, cy + t.px(4), text=T("把 PDF 图纸拖到这里"),
+        if self.mode == XLS_SHEET:
+            title = T("把 Excel 表格拖到这里")
+            support = T("支持 .xlsx，表格结构与公式保持不变")
+        else:
+            title = T("把 PDF 图纸拖到这里")
+            support = T("支持矢量图纸与含位图标注的图纸")
+        self.create_text(w // 2, cy + t.px(4), text=title,
                          fill=TEXT if self._hover else TEXT_DIM,
                          font=t.font(t.font_size + 3, bold=True))
         hint = T("也可以点这里选择文件") if HAS_DND else T("点击选择文件")
         self.create_text(w // 2, cy + t.px(28),
-                         text=f"{hint} · {T('支持矢量图纸与含位图标注的图纸')}",
+                         text=f"{hint} · {support}",
                          fill=TEXT_FAINT, font=t.font(t.font_size - 1))
 
 
@@ -1658,7 +1666,7 @@ class SettingsDialog:
 # ===========================================================================
 # 主窗口
 # ===========================================================================
-class App(GlassWindow):
+class App(ExcelSheetMixin, GlassWindow):
     def __init__(self):
         cfg = load_config()
         self._cfg = cfg
@@ -1677,7 +1685,8 @@ class App(GlassWindow):
 
         self.win.title(app_title())
         self._set_window_icon()
-        self.files = []
+        # 两张工作表各自一份待翻译清单，self.files 指向当前那张
+        self._init_sheet_state()
         self.out_dir = ""
         self.msg_q = queue.Queue()
         self.busy = False
@@ -1768,6 +1777,20 @@ class App(GlassWindow):
         self.card_strip = Card(host, t, radius=12, padding=14, shadow=12,
                                shadow_alpha=100, height=78)
         self.card_strip.pack(fill="x", pady=(0, t.px(12)))
+
+        # 两张工作表共用一个窗口。页签放在全局状态条下面；切页只换内容，
+        # 卡片数量不变，_fit_vertical 的分配逻辑不用推倒重来。
+        self.sheetbar = tk.Frame(host, bg=GLASS_TINT)
+        self.sheetbar.pack(fill="x", pady=(0, t.px(12)))
+        for _key, _label in ((PDF_SHEET, T("PDF 图纸翻译")),
+                             (XLS_SHEET, T("Excel 表格翻译"))):
+            _b = RoundButton(self.sheetbar, t, _label,
+                             kind="primary" if _key == self.sheet else "ghost",
+                             height=32, width=150,
+                             command=lambda k=_key: self._switch_sheet(k))
+            _b.pack(side="left", padx=(0, t.px(8)))
+            self.sheet_btns[_key] = _b
+
         # 用 Text 而不是 Label：一行里要分三种颜色（标签灰、状态绿、模型白），
         # Label 只能整段一个颜色，全绿会刺眼
         self.strip = tk.Text(self.card_strip.body, height=2, bg=CARD_BG,
@@ -1887,8 +1910,11 @@ class App(GlassWindow):
 
         tk.Label(row2, text=T("输出单位"), bg=CARD_BG, fg=TEXT_DIM,
                  font=t.font(t.font_size - 1)).pack(side="left")
-        self.sel_unit = SelectBox(row2, t, items=i18n.unit_options(),
-                                  value=tr.unit_mode, command=self._on_unit_change,
+        # 两张工作表统一公制。保留 SelectBox 是为了让既有 sel_unit.get()
+        # 读取点不用改：只给一个选项，值永远是 metric，用户也改不动。
+        self.sel_unit = SelectBox(row2, t,
+                                  items=[("metric", "KG / MM / N（公制）")],
+                                  value="metric", command=self._on_unit_change,
                                   height=30)
         self._fit_select(self.sel_unit, 186)
         self.sel_unit.pack(side="left", padx=(t.px(8), 0))
@@ -1898,7 +1924,7 @@ class App(GlassWindow):
         row3.pack(fill="x")
         tk.Label(row3, text=T("输出到"), bg=CARD_BG, fg=TEXT_DIM,
                  font=t.font(t.font_size - 1)).pack(side="left")
-        self.lbl_out = tk.Label(row3, text=T("源文件旁（每份一个文件夹）"),
+        self.lbl_out = tk.Label(row3, text=T("源文件旁"),
                                 bg=CARD_BG, fg=TEXT,
                                 font=t.font(t.font_size - 1))
         self.lbl_out.pack(side="left", padx=(t.px(10), 0))
@@ -1924,6 +1950,19 @@ class App(GlassWindow):
                                         command=self._export_word)
             self.btn_word.pack(side="left", padx=(t.px(10), 0))
             self.btn_word.set_enabled(False)
+
+        # 「复核清单」只在 Excel 页出现，初始不 pack；「打开输出文件夹」两页都在。
+        self.btn_review = RoundButton(self.bar, t, T("复核清单"), kind="ghost",
+                                      height=46, width=112,
+                                      font_size=t.font_size + 1,
+                                      command=self._open_review)
+        self.btn_review.set_enabled(False)
+        self.btn_open = RoundButton(self.bar, t, T("打开输出文件夹"), kind="ghost",
+                                    height=46, width=150,
+                                    font_size=t.font_size + 1,
+                                    command=self._open_output)
+        self.btn_open.pack(side="left", padx=(t.px(10), 0))
+        self.btn_open.set_enabled(False)
 
         self.pbar = tk.Canvas(host, height=t.px(5), bg=GLASS_TINT,
                               highlightthickness=0, bd=0)
@@ -2032,10 +2071,11 @@ class App(GlassWindow):
         avail = self._size[1] - title_h - t.px(12)
         # 固定不动的部分，加上它们之间的间距（四段 12，两段 8）
         fixed = (self.card_strip.winfo_reqheight()
+                 + self.sheetbar.winfo_reqheight()
                  + self.card_opt.winfo_reqheight()
                  + self.btn.winfo_reqheight()
                  + self.pbar.winfo_reqheight()
-                 + gap * 4 + t.px(8) * 2)
+                 + gap * 5 + t.px(8) * 2)
         flex = avail - fixed
 
         d_max, l_max = t.px(132), t.px(186)      # 宽裕时的样子
@@ -2110,25 +2150,16 @@ class App(GlassWindow):
 
     def _on_doc_change(self, *a):
         """
-        切文档类型。
+        切文档类型，只换翻译规则。
 
-        切到「文档」时把输出单位落到「保持原样」，并且显式告诉用户我替他改了 ——
-        这一步必须做：文档模式下单位换算（2.79 米 → 2790mm）本身就是错的，
-        但用户看不出「译文里的数字为什么被改过」，只会觉得程序算错了数。
-        反过来切回「图纸」时不动单位：他可能为了别的目的自己调过。
-
-        为什么不干脆把单位下拉禁用：有人确实需要「文档 + 换算成英制」
-        （英文说明书给美国客户看），禁掉就把这条路堵死了。
+        输出单位已经固定成公制，这里不再联动改单位：旧版切到「文档」会把
+        units 落到 keep，和「两张工作表统一公制」的口径冲突。单位下拉只剩
+        一项，用户也改不动，再写一次 set_direction(units=...) 是无效操作。
         """
         if self.sel_doc is None:
             return
         dt = self.sel_doc.get()
         self.translator.set_direction(doc_type=dt)
-        if dt == "general" and self.sel_unit.get() != "keep":
-            self.sel_unit.set_value("keep")
-            self.translator.set_direction(units="keep")
-            self._say(T("已切到「文档」：单位不再换算，句子按完整语法译。"
-                        "确实需要换算的话，改上面的「输出单位」即可。"), "dim")
 
     def _draw_progress(self):
         """自绘进度条：Tk 原生 ttk 进度条在高分屏上又丑又不跟主题"""
@@ -2256,17 +2287,17 @@ class App(GlassWindow):
         except Exception:
             pass
 
-    @staticmethod
-    def _clean_paths(paths):
-        """把拖进来/选进来的字符串收拾成一份去重后的 PDF 路径清单。
+    def _clean_paths(self, paths):
+        """把拖进来/选进来的字符串收拾成一份去重后的路径清单。
 
-        拖拽事件给的是 Windows 风格的一串路径，重复拖同一份要过滤掉，
-        否则列表面会出现两行同名文件，跑起来翻两遍。
+        PDF 页只收 .pdf，Excel 页只收 .xlsx；拖拽事件给的是 Windows 风格
+        的一串路径，重复拖同一份要过滤掉，否则列表里会翻两遍。
         """
+        ext = ".xlsx" if self.sheet == XLS_SHEET else ".pdf"
         out = []
         for p in paths:
             p = (p or "").strip()
-            if p.lower().endswith(".pdf") and os.path.isfile(p) and p not in out:
+            if p.lower().endswith(ext) and os.path.isfile(p) and p not in out:
                 out.append(p)
         return out
 
@@ -2321,8 +2352,13 @@ class App(GlassWindow):
     def _pick_files(self):
         if self.busy:
             return
-        picked = filedialog.askopenfilenames(title=T("选择 PDF 图纸"),
-                                             filetypes=[(T("PDF 文件"), "*.pdf")])
+        if self.sheet == XLS_SHEET:
+            picked = filedialog.askopenfilenames(
+                title=T("选择 Excel 表格"),
+                filetypes=[(T("Excel 文件"), "*.xlsx")])
+        else:
+            picked = filedialog.askopenfilenames(title=T("选择 PDF 图纸"),
+                                                 filetypes=[(T("PDF 文件"), "*.pdf")])
         self._add_paths(list(picked))
 
     def _remove_selected(self):
@@ -2342,7 +2378,7 @@ class App(GlassWindow):
         if not messagebox.askokcancel(
                 T("清空列表"),
                 i18n.fmt("要移除列表里的 {n} 个文件吗？\n"
-                         "只是从列表里拿掉，磁盘上的 PDF 不会被删除。",
+                         "只是从列表里拿掉，磁盘上的文件不会被删除。",
                          n=len(self.files)),
                 parent=self.win):
             return
@@ -2568,13 +2604,18 @@ class App(GlassWindow):
                     if self.btn_word is not None:
                         self.btn_word.set_enabled(bool(self.word_jobs))
                     self.set_progress(0, 1)
-                    self._finish(*payload)
+                    if payload and payload[0] == "__xlsx__":
+                        self._finish_xlsx(*payload[1:])
+                    else:
+                        self._finish(*payload)
         except queue.Empty:
             pass
         self.win.after(80, self._poll_queue)
 
     # ----------------------------- 转换 -----------------------------
     def _start(self):
+        if self.sheet == XLS_SHEET:
+            return self._start_xlsx()
         if self.busy:
             return
         if not self.files:
