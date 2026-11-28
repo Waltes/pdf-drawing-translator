@@ -3254,7 +3254,7 @@ def _selftest():
         doc = pymupdf.open()
         page = doc.new_page(width=420, height=300)
         y = 60
-        for s in ('OD 4"', "THK 1-1/2''", "Panel 25 lb", "Brass bushing"):
+        for s in ('OD 4"', "THK 1-1/2''", "25 lb", "Brass bushing"):
             page.insert_text((40, y), s, fontsize=12)
             y += 26
         doc.save(src)
@@ -3338,7 +3338,14 @@ def _selftest():
         text = d2[0].get_text()
         d2.close()
 
-        # 三条各考一种单位：英寸符号、两个单引号当英寸、磅
+        # 三条各考一种单位：英寸符号、两个单引号当英寸、磅。
+        #
+        # 磅这一条**不能**带实词（原来是 `Panel 25 lb`）。自检把 AI 和在线通道
+        # 全关了（第 3244、3246 行，注释写着「绝不允许联网」），带实词的样本
+        # 必然翻不出来、按漏译清空，换算跟着被跳过 —— 那测的是「有没有配翻译
+        # 通道」，不是「换算对不对」，于是长期红着报「换算失败」，误导。
+        # 纯单位样本走本地换算，才是这一项要验的东西；
+        # 「英文图纸出英文版、只换单位」那条主场景由 _check_unit_same_lang.py 覆盖。
         for want, note in (("101.60mm", '4" → 101.60mm'),
                            ("38.10mm", "1-1/2'' → 38.10mm"),
                            ("11.34kg", "25 lb → 11.34kg")):

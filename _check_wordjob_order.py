@@ -8,8 +8,8 @@ except），此刻 PDF 已经躺在磁盘上，按钮却仍然是灰的 —— �
 本脚本不联网、不真翻：把 process_pdf 换成一个「写出文件就返回」的假函数，
 再让收尾里的 write_metric_report 抛异常，检查登记有没有在异常之前发生。
 
-最后做反证：从 git HEAD 取改动前的 app.py 跑同一套假环境，那条必须失败，
-否则说明这个测试根本没测到东西。
+最后做反证：取「修复之前」那一版 app.py（固定提交 3f5698f，不跟着 HEAD 走）
+跑同一套假环境，那条必须失败，否则说明这个测试根本没测到东西。
 
 跑法：
     python _check_wordjob_order.py
@@ -24,6 +24,10 @@ import importlib.util
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 os.environ.setdefault("PDF_TRANSLATOR_NO_POPUP", "1")
+
+# 反证用的旧版本：1.3.2 的提交，登记还在收尾末尾。
+# 不要改成 HEAD —— 修复提交之后 HEAD 就是新版，反证会假通过。
+OLD_REF = "3f5698f"
 
 import app as A                                            # noqa: E402
 
@@ -146,9 +150,14 @@ def run_worker(mod, tmp, explode, auto=False):
 
 
 def load_head_app(tmp):
-    """把 git HEAD 的 app.py 捞出来当另一个模块导入，用作反证"""
+    """捞出「修复之前」那一版的 app.py 当另一个模块导入，用作反证。
+
+    引用的是**固定提交**，不是 HEAD —— 修复一旦提交，HEAD 就变成修好的版本，
+    反证会自己失效（变成「改动前也能登记」的假绿灯，白留一条测不出东西的检查）。
+    这里钉在 3f5698f（1.3.2，登记仍在收尾末尾）。
+    """
     import subprocess
-    src = subprocess.run(["git", "show", "HEAD:app.py"], cwd=HERE,
+    src = subprocess.run(["git", "show", OLD_REF + ":app.py"], cwd=HERE,
                          capture_output=True, check=True).stdout
     path = os.path.join(HERE, "_app_head_tmp.py")
     with open(path, "wb") as f:
@@ -201,7 +210,7 @@ def main():
     shutil.rmtree(tmp, ignore_errors=True)
 
     # 4) 反证：改动前的 app.py 在同样条件下必须登记不到
-    print("\n反证（git HEAD，改动前）：")
+    print(f"\n反证（{OLD_REF}，1.3.2 登记仍在收尾末尾）：")
     try:
         mod, path = load_head_app(HERE)
         mod._edition.word_export = lambda: True

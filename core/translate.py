@@ -2635,10 +2635,26 @@ class Translator:
                     return True
             return False
 
+        # 「这条按设计就不该翻」的标记：_resolve 返回 dst=None 就是这种。
+        # 两条来源：① 源语言与目标语言相同（英文图纸出英文版）；
+        # ② 源语言选定了，而这条文字的语种不是它（英→中里的中文标注）。
+        # 这两种情形通道**必然原样退回**，跟「接口挂了退回」长得一模一样，
+        # 只能靠方向判，不能靠输出比。
+        no_tx = [self._resolve(hint)[1] is None for _t, hint in items]
+
         fixed = []
-        for raw, m, pairs in zip(results, plain, metas):
+        for raw, m, pairs, skip in zip(results, plain, metas, no_tx):
             r = raw or ""
-            if r.strip() and r.strip() != m.strip():
+            if skip:
+                # 不该翻的条目：保住原文，只把锁定词的遮罩还原回去。
+                #
+                # 原先这里跟「通道失败」共用同一条清空分支，代价很实：
+                # 「英文图纸出英文版、只把英寸换成毫米」整个不工作 ——
+                # 每条带实词的标注都被判成没翻成、清空，清空即 continue，
+                # 后面的单位换算全被跳过。图上留一排英寸，单位声明却写着 mm，
+                # 只在日志里留一句「未译 n 条」。2026-11-29 自检两项因此长期红。
+                r = self._unmask_locked(m, pairs)
+            elif r.strip() and r.strip() != m.strip():
                 r = self._unmask_locked(r, pairs)
             elif r.strip() and (_cjk.search(m) or _has_words(m)):
                 r = ""            # 原样退回且原文有实词 = 这条没翻成

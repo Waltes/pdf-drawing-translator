@@ -1731,6 +1731,13 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                 units.append(("size", g, t, "en"))
             elif g.lang in ("zh", "en"):
                 units.append(("single", g, t, g.lang))
+            elif is_unit_declaration(t, unit_mode):
+                # 单位声明格里的写法可能短到认不出语种（`mm`、`MM`、`IN`）。
+                # detect_lang 判 none，又没有任何数字可换算，原先在上一行就被
+                # 直接丢掉 —— 英制输出时单位栏从头到尾没人碰，图上数值是英寸、
+                # 单位栏还写着 mm，车间按毫米读。
+                # 只兜这一种：认成单位声明才收，别的 none 条目照旧跳过。
+                units.append(("single", g, t, "en"))
 
         stat["targets"] += len(units)
         stat["paragraphs"] += len(paras)
@@ -1788,21 +1795,6 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                     if doc_type != DOC_GENERAL:
                         new_text = typography.unify_length(new_text)
 
-                # 内容和原文一样（只差数字尾零、空格这些写法）就什么都别做。
-                #
-                # 原来这里只判 `new_text != text`，于是「25mm → 25.00mm」这种
-                # 纯粹由后处理补出来的差异也被当成译文：原字被擦掉、用我们的
-                # 字体重写一遍。上游一旦把符号弄错（OCR 把 ø 认成 @、
-                # PDF 字体缺 ToUnicode 把 ⌀ 抽成 ·），错字就印到图上了 ——
-                # 客户报的 ø12mm 变 @12.00mm 正是这条路。
-                #
-                # 只有「原文里既无汉字也无拉丁字母」才静默跳过（纯尺寸、纯代号，
-                # 本来就不需要处理）。别的条目内容没变就是没翻出来，要照常记漏译，
-                # 不能在这里把真实的失败悄悄吃掉。
-                if typography.same_content(new_text, text) and \
-                        not typography.needs_translation(text):
-                    continue
-
                 # 上一版自己写下的说明行（「原图英寸，已换算」/
                 # 「converted from inch」）：整块擦掉，不重写。
                 # 用户拿我们出过的图再处理一次（客户退回、改语种重出）很常见，
@@ -1817,9 +1809,32 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
 
                 # 单位声明格先拦下来：它不是尺寸，不能参与换算，
                 # 也不能当普通文字翻（翻成「英寸」就等于没处理）。
+                #
+                # 这两条判断必须排在下面「内容没变就跳过」之前。
+                # 声明格就是 `mm`、`inch`、`英寸` 这种一个单位词的短格子，
+                # 正是 `needs_translation` 判成「无需处理」的那一类：
+                # 只要它没被翻译通道改写（同语种输出、或本来就没什么可翻），
+                # 就会在下面被静默跳过，单位声明永远轮不到改写 ——
+                # 于是「数值换成 78.74"、单位栏还写着 mm」这种自相矛盾的图
+                # 就产出去了。自检里「英制输出的单位声明已改写」长期红的就是这条。
                 if need_metric and kind in ("single", "size") and \
                         is_unit_declaration(text, unit_mode):
                     decl_entries.append((payload, text))
+                    continue
+
+                # 内容和原文一样（只差数字尾零、空格这些写法）就什么都别做。
+                #
+                # 原来这里只判 `new_text != text`，于是「25mm → 25.00mm」这种
+                # 纯粹由后处理补出来的差异也被当成译文：原字被擦掉、用我们的
+                # 字体重写一遍。上游一旦把符号弄错（OCR 把 ø 认成 @、
+                # PDF 字体缺 ToUnicode 把 ⌀ 抽成 ·），错字就印到图上了 ——
+                # 客户报的 ø12mm 变 @12.00mm 正是这条路。
+                #
+                # 只有「原文里既无汉字也无拉丁字母」才静默跳过（纯尺寸、纯代号，
+                # 本来就不需要处理）。别的条目内容没变就是没翻出来，要照常记漏译，
+                # 不能在这里把真实的失败悄悄吃掉。
+                if typography.same_content(new_text, text) and \
+                        not typography.needs_translation(text):
                     continue
 
                 # 记下「这一条确实换算过」的最终译文，供【标注】版标黄。
