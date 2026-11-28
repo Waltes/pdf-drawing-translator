@@ -2429,9 +2429,9 @@ class App(GlassWindow):
                     else f"{max(1, round(mb * 1024))} KB")
         if mode == "doc":
             return True, i18n.fmt(
-                "已导出 {f}：{n} 页、{t} 个表格、{sz}（按文档转，能加行改列）",
+                "已导出 {f}：{n} 页、{t} 个表格、{g} 张图、{sz}（按文档转，能加行改列）",
                 f=os.path.basename(docx_path), n=info["pages"],
-                t=info["tables"], sz=size_txt)
+                t=info["tables"], g=info.get("figures", 0), sz=size_txt)
         return True, i18n.fmt(
             "已导出 {f}：{n} 页、{b} 个可编辑文本框、{sz}",
             f=os.path.basename(docx_path), n=info["pages"],

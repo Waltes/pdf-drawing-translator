@@ -388,8 +388,8 @@ EN = {
     "转 Word 失败（{e}）": "Word export failed ({e})",
     "已导出 {f}：{n} 页、{b} 个可编辑文本框、{sz}":
         "Exported {f}: {n} page(s), {b} editable text boxes, {sz}",
-    "已导出 {f}：{n} 页、{t} 个表格、{sz}（按文档转，能加行改列）":
-        "Exported {f}: {n} page(s), {t} table(s), {sz} "
+    "已导出 {f}：{n} 页、{t} 个表格、{g} 张图、{sz}（按文档转，能加行改列）":
+        "Exported {f}: {n} page(s), {t} table(s), {g} image(s), {sz} "
         "(converted as a document — rows and columns are editable)",
     "转 Word（{i}/{n}）：{f}": "To Word ({i}/{n}): {f}",
     "转 Word（{i}/{n}）：{f} · {m}": "To Word ({i}/{n}): {f} · {m}",

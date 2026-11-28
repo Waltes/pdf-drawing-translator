@@ -13,7 +13,10 @@
 1. 弱框线表格（只有外框、行与行之间没有横线）靠文字基线推断行，
    遇到「一格内垂直居中、邻格顶对齐」时会把文字归错行 —— 需要人工拖一下。
 2. 跨页的同一个表会变成两个表，不做自动拼接。
-3. 表格里的插图、勾选框等非文字元素不还原。
+3. 版面中间的插图（嵌在正文里的图纸、产品照片）整块按页面效果渲染成
+   一张图插进 Word —— 看得见、位置对，但图里的字不能编辑。图上的
+   文字层如果单独抽成段落，就会和正文混在一起，比缺图更难用，所以
+   整块归图。表格单元格内部的小图标（勾选框、对钩）不还原。
 4. 版式与原文不会一致：字体替换、列宽按比例、行高自适应。
 """
 
@@ -57,6 +60,10 @@ CELL_JOIN_K = 1.8
 # 表格识别会把「第 X 页，共 Y 页」框进表格底部，进 Word 就成了最后一格里的字。
 FOOTER_ZONE = 30
 
+# 距页面顶部这么多 pt 以内算页眉。
+# 正文起点在 46pt（页边距）以下，页眉字贴在 14pt 附近，取 46 不会误抓正文。
+HEADER_ZONE = 46
+
 # 判定「这是文档而不是图纸」的表格占比门槛。
 # 询价单最低一页的大表占 24%，图纸标题栏不到 10%，取 20% 落在中间。
 TABLE_DOC_RATIO = 0.20
@@ -66,6 +73,15 @@ TABLE_DOC_RATIO = 0.20
 # 位图那条是给「图形是扫描/贴图」的图纸兜底（BR-01 只有 21 个图元）。
 GRAPHIC_ITEMS = 500
 GRAPHIC_AREA = 0.25
+
+# 插图块的面积门槛：位图占页面 5% 以上才算「正文里的插图」，整块插进 Word。
+# 询价单里那两张图纸占 35.6% / 33.7%；logo、勾选框、水印都在 1% 上下。
+# 门槛取 5% 是为了既不漏掉小一号的产品照片，也不把页眉小图标当成插图。
+FIGURE_MIN_AREA = 0.05
+
+# 插图渲染精度。300dpi 是看图打印都不糊的下限；
+# Web 用图只需 200，但工程图纸上的小字在 200dpi 下会糊成一团。
+FIGURE_DPI = 300
 
 
 # ---------------------------------------------------------------- 表格模型
@@ -261,9 +277,174 @@ def _make_cell(sps, join_lines=False):
     return {"text": text, "size": round(size, 1), "bold": False, "align": "left"}
 
 
+# ---------------------------------------------------------------- 页眉页脚
+
+def _split_chrome(page, spans):
+    """
+    把一页的文字拆成 页眉 / 页脚 / 正文 三份。
+
+    为什么要拆：源 PDF 每页都印着一行页眉和「第 X 页，共 Y 页」。如果照原样
+    当正文段落输出，Word 每页开头结尾各多一行 —— 页数一多就顶出空白页
+    （只剩页脚那行字独占一页）。搬进 Word 的页眉页脚区才是文档该有的样子，
+    而且页码交给域，后面加行删段不用手动改页码。
+    """
+    h_cut = HEADER_ZONE
+    f_cut = page.rect.height - FOOTER_ZONE
+    head, foot, body = [], [], []
+    for s in spans:
+        y = s["origin"][1]
+        if y < h_cut:
+            head.append(s)
+        elif y > f_cut:
+            foot.append(s)
+        else:
+            body.append(s)
+    return head, foot, body
+
+
+def _line_text(spans):
+    """把一撮 span 按横向顺序拼回一行文字（页眉页脚都是单行）"""
+    if not spans:
+        return ""
+    order = sorted(spans, key=lambda s: s["origin"][0])
+    return "".join(s["text"] for s in order).strip()
+
+
+def _chrome_key(t):
+    """比对页眉页脚时把页码数字抹平：每页都写着不同的页数，不抹平就永远对不上"""
+    return _PAGENO_RE.sub("第 # 页，共 # 页", t)
+
+
+def _consensus(texts):
+    """
+    多页比对，取「大多数页都一样」的那条。
+
+    只要有一页不同（封面没有页眉、某页换成客户名），就不搬去 Word 页眉页脚，
+    宁可留在正文里 —— 统一成固定文字会把差异抹掉，那是改内容，不是排版。
+    """
+    texts = [t for t in texts if t]
+    if not texts:
+        return None
+    keys = [_chrome_key(t) for t in texts]
+    best = max(set(keys), key=keys.count)
+    if keys.count(best) < max(2, int(len(texts) * 0.8)):
+        return None
+    return texts[keys.index(best)]
+
+
+# 「第 4 页，共 10 页」这类页码句，转成页码域时按它拆
+_PAGENO_RE = re.compile(r"第\s*(\d+)\s*页\s*[，,、]?\s*共\s*(\d+)\s*页")
+
+
+def _add_field(par, instr, placeholder="1"):
+    """往段落里塞一个域（PAGE / NUMPAGES），Word 打开后自动算出真实页码"""
+    fld = parse_xml(
+        '<w:fldSimple xmlns:w="http://schemas.openxmlformats.org/'
+        'wordprocessingml/2006/main" w:instr="%s"><w:r><w:rPr>'
+        '<w:rFonts w:ascii="%s" w:hAnsi="%s" w:eastAsia="%s"/>'
+        '<w:sz w:val="18"/></w:rPr><w:t>%s</w:t></w:r></w:fldSimple>'
+        % (instr, FONT_LATIN, FONT_LATIN, FONT_CJK, placeholder))
+    par._p.append(fld)
+
+
+def _set_header(section, text):
+    """原文页眉 → Word 页眉（左对齐，9pt）"""
+    p = section.header.paragraphs[0]
+    p.text = ""
+    p.alignment = WD_ALIGN_PARAGRAPH.LEFT
+    run = p.add_run(text)
+    _set_run_font(run, 9)
+
+
+def _set_footer(section, text):
+    """
+    原文页脚 → Word 页脚。
+
+    页码句（第 X 页，共 Y 页）替换成 PAGE / NUMPAGES 域：重排后页数会变，
+    写死的数字第一页就不对了。不是页码句就原样放，居中。
+    """
+    p = section.footer.paragraphs[0]
+    p.text = ""
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    m = _PAGENO_RE.search(text or "")
+    if not m:
+        if text:
+            _set_run_font(p.add_run(text), 9)
+        return
+    pre, post = text[:m.start()], text[m.end():]
+    if pre:
+        _set_run_font(p.add_run(pre), 9)
+    _set_run_font(p.add_run("第 "), 9)
+    _add_field(p, " PAGE ")
+    _set_run_font(p.add_run(" 页，共 "), 9)
+    _add_field(p, " NUMPAGES ")
+    _set_run_font(p.add_run(" 页"), 9)
+    if post:
+        _set_run_font(p.add_run(post), 9)
+
+
+# ---------------------------------------------------------------- 插图块
+
+def _page_figures(page, spans):
+    """
+    挑出页面上的「插图块」——整张位图，以及压在它上面的那层文字。
+
+    为什么必须单独处理：文档型 PDF 里经常把图纸、产品照片、表格式规格
+    截图以位图形式嵌在正文中间，译文不作成文字层盖在图上（翻译工具就是
+    这么做的：剥掉原文字层后渲染底图，再在原位覆盖中文）。
+
+    这类块两条路都走不通：
+      * 只抽文字 → 图没了，图上的字散成几十个段落跟正文混排（比缺图更糟）；
+      * 只插图  → 插进去的是英文原图，中文译文全丢。
+    所以整块按「页面现在长什么样」渲染成一张图，插进 Word 对应位置。
+
+    过滤用面积：logo、勾选框、水印都在 1% 上下，图纸和照片远超 5%。
+    """
+    area = max(page.rect.get_area(), 1.0)
+    figs, seen = [], set()
+
+    for info in page.get_image_info(xrefs=True):
+        bb = info.get("bbox")
+        if not bb:
+            continue
+        r = pymupdf.Rect(bb)
+        if r.get_area() / area < FIGURE_MIN_AREA:
+            continue
+        # 同一块图有时会报两遍（分块贴图 / 复用 xref），按位置去重
+        key = (round(r.x0), round(r.y0), round(r.x1), round(r.y1))
+        if key in seen:
+            continue
+        seen.add(key)
+        figs.append({"bbox": tuple(r), "rect": r})
+
+    # 位图边界不一定框得住它的文字层：标题栏那行常常比边框多出几十磅。
+    # 渲染区扩到「origin 落在框内的所有文字」的外包，右边那半截字才不会被裁掉。
+    for f in figs:
+        rr = f["rect"]
+        clip = pymupdf.Rect(rr)
+        for s in spans:
+            x, y = s["origin"]
+            if rr.x0 - 2 <= x <= rr.x1 + 2 and rr.y0 - 2 <= y <= rr.y1 + 2:
+                clip |= pymupdf.Rect(s["bbox"])
+        f["clip"] = clip & page.rect
+        f["w"] = f["clip"].width
+        f["h"] = f["clip"].height
+        f["y"] = f["clip"].y0
+    return figs
+
+
+def _add_figure(docx, page, fig, content_pt):
+    """把插图块按 FIGURE_DPI 渲染后插进 Word（宽度不超过版心）"""
+    pix = page.get_pixmap(clip=fig["clip"], dpi=FIGURE_DPI, alpha=False)
+    w = min(fig["w"], content_pt)
+    docx.add_picture(io.BytesIO(pix.tobytes("png")), width=Pt(w))
+    docx.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
+    return w
+
+
 # ---------------------------------------------------------------- 段落块
 
-def _paragraph_blocks(page, spans, table_boxes):
+def _paragraph_blocks(page, spans, table_boxes, fig_boxes=()):
     """
     表格以外的文字 → 段落块。
 
@@ -273,10 +454,22 @@ def _paragraph_blocks(page, spans, table_boxes):
     spans 传进来的是**整页去重后**的列表，用它当白名单过滤：
     双写文字层的两条常常落在不同的 block 里，只在块内去重会漏掉
     （页眉那两行就是这么重复出来的）。
+
+    fig_boxes 里的文字一律不算段落：它们属于插图，已经随整张图进 Word 了，
+    再抽一遍就是「图上一份 + 正文一份」的重复。
     """
     kept = {(round(s["origin"][0], 1), round(s["origin"][1], 1), s["text"])
             for s in spans}
     foot_cut = page.rect.height - FOOTER_ZONE
+
+    def inside_figure(sp):
+        # 用基线起点判定，不用 bbox：跨在插图边界上的那行字（标题栏里常见的
+        # 长行，右端比位图多出几十磅）起点在框内，就该归图，否则会重复。
+        x, y = sp["origin"]
+        for bx0, by0, bx1, by1 in fig_boxes:
+            if bx0 - 2 <= x <= bx1 + 2 and by0 - 2 <= y <= by1 + 2:
+                return True
+        return False
 
     def inside_table(sp):
         x, y = sp["origin"]
@@ -307,6 +500,8 @@ def _paragraph_blocks(page, spans, table_boxes):
                     "origin": tuple(s.get("origin") or (0, 0)),
                     "bbox": tuple(s.get("bbox") or (0, 0, 0, 0)),
                 }
+                if inside_figure(item):
+                    continue          # 插图里的字，整块随图走
                 if inside_table(item):
                     continue
                 key = (round(item["origin"][0], 1), round(item["origin"][1], 1), text)
@@ -511,15 +706,17 @@ def export_pdf_doc(pdf_path, docx_path, progress=None):
     src = pymupdf.open(pdf_path)
     docx = Document()
 
-    # 页面尺寸照抄第一页（A4 竖版多见），四边距 1.8cm 左右
+    # 页面尺寸照抄第一页（A4 竖版多见）。
+    # 上下边距 40pt 是贴着原文内容区定的：原文正文从 46pt 排到 813pt（766pt 高），
+    # Word 版心若按 46pt 只剩 751pt，插了图的那几页就会多顶出一页只有页脚的空白页。
     first = src[0].rect
     sec = docx.sections[0]
     sec.page_width = Pt(first.width)
     sec.page_height = Pt(first.height)
     sec.left_margin = Pt(46)
     sec.right_margin = Pt(46)
-    sec.top_margin = Pt(46)
-    sec.bottom_margin = Pt(46)
+    sec.top_margin = Pt(40)
+    sec.bottom_margin = Pt(40)
 
     # 正文默认字体
     style = docx.styles["Normal"]
@@ -527,8 +724,9 @@ def export_pdf_doc(pdf_path, docx_path, progress=None):
     style.font.size = Pt(10)
     style.element.rPr.rFonts.set(qn("w:eastAsia"), FONT_CJK)
 
-    n_tables = n_paras = 0
+    n_tables = n_paras = n_figs = 0
     total = len(src)
+    heads, feet = [], []
 
     for pno in range(total):
         if progress:
@@ -536,19 +734,52 @@ def export_pdf_doc(pdf_path, docx_path, progress=None):
         page = src[pno]
         spans = _dedupe_ghosts(_spans_of(page))
 
-        tables = page.find_tables().tables
+        # 页眉页脚先摘出来：它们不进正文，最后统一放进 Word 的页眉页脚区
+        head, foot, spans = _split_chrome(page, spans)
+        heads.append(_line_text(head))
+        feet.append(_line_text(foot))
+
+        # 插图必须先认出来：它框住的那片文字不能进段落，也不能进表格
+        figs = _page_figures(page, spans)
+        fig_boxes = [f["bbox"] for f in figs]
+
+        tables = []
+        for t in page.find_tables().tables:
+            tr = pymupdf.Rect(t.bbox)
+            # 图纸里的线框常被误认成表格。这种「表格」整张落在插图里，
+            # 图已经插进去了，再补一张表就是同一份内容出现两遍。
+            hit = 0.0
+            for fb in fig_boxes:
+                hit = max(hit, (tr & pymupdf.Rect(fb)).get_area())
+            if hit / max(tr.get_area(), 1.0) > 0.5:
+                continue
+            tables.append(t)
+
         table_boxes = [t.bbox for t in tables]
+
+        # 表格若与插图有小面积重叠（不是整张落在图里那种），重建立表时
+        # 不能把图里的字再填进格子，否则同一句话在图和表里各出现一次
+        if fig_boxes:
+            def _in_fig(s):
+                x, y = s["origin"]
+                return any(bx0 - 2 <= x <= bx1 + 2 and by0 - 2 <= y <= by1 + 2
+                           for bx0, by0, bx1, by1 in fig_boxes)
+            cell_spans = [s for s in spans if not _in_fig(s)]
+        else:
+            cell_spans = spans
+
         models = []
         for t in tables:
-            m = _table_model(t, spans, page.rect.height)
+            m = _table_model(t, cell_spans, page.rect.height)
             if m and len(m["rows"]) >= 2:
                 models.append({"y": t.bbox[1], "model": m})
 
-        paras = _paragraph_blocks(page, spans, table_boxes)
+        paras = _paragraph_blocks(page, spans, table_boxes, fig_boxes)
 
-        # 按纵向位置把段落和表格穿插输出
+        # 按纵向位置把段落、表格、插图穿插输出
         items = [("p", b["y"], b) for b in paras] + \
-                [("t", m["y"], m["model"]) for m in models]
+                [("t", m["y"], m["model"]) for m in models] + \
+                [("f", f["y"], f) for f in figs]
         items.sort(key=lambda it: it[1])
 
         for kind, _y, obj in items:
@@ -556,6 +787,11 @@ def export_pdf_doc(pdf_path, docx_path, progress=None):
                 _add_table(docx, obj, first.width - 92)
                 n_tables += 1
                 docx.add_paragraph()
+            elif kind == "f":
+                # 图后不再补空段：图自己就是一个段落，再补一个就多出约 13pt，
+                # 第 6 页那张图加上后面的表格正好卡在这个高度上，会顶出空白页
+                _add_figure(docx, page, obj, first.width - 92)
+                n_figs += 1
             else:
                 _add_paragraph(docx, obj)
                 n_paras += 1
@@ -565,10 +801,22 @@ def export_pdf_doc(pdf_path, docx_path, progress=None):
 
     src.close()
 
+    # 页眉页脚：全部页都写同一句才搬进 Word 版式区，否则留在正文里不动
+    hdr, ftr = _consensus(heads), _consensus(feet)
+    if hdr or ftr:
+        # 首页若是封面（原本就没印页眉页码），Word 里也让首页留空，
+        # 不然封面凭空多出一行页眉，看着像是我们加的
+        if not (heads[0] or feet[0]) and any(heads[1:] + feet[1:]):
+            sec.different_first_page_header_footer = True
+    if hdr:
+        _set_header(sec, hdr)
+    if ftr:
+        _set_footer(sec, ftr)
+
     # 先写临时文件，成功再改名 —— 失败时不在输出目录留半成品
     tmp = docx_path + ".part"
     docx.save(tmp)
     os.replace(tmp, docx_path)
 
     return {"pages": total, "tables": n_tables, "paragraphs": n_paras,
-            "seconds": round(time.time() - t0, 1)}
+            "figures": n_figs, "seconds": round(time.time() - t0, 1)}
