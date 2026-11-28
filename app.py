@@ -2559,6 +2559,14 @@ class App(GlassWindow):
                     self.busy = False
                     self.btn.set_enabled(True)
                     self.btn.set_text(T("开始转换"))
+                    # 「转 Word」必须在这里接回来。
+                    # 登记 wordjob 的时刻一定还在翻译过程中（busy=True），那时
+                    # 只能保持禁用；翻译收尾如果不把状态补上，按钮就一直是灰的 ——
+                    # 用户翻完点不动，只能重翻一遍才拿得到 docx。1.2.0~1.3.1
+                    # 一直是这个症状，之前的端到端检查直接塞 word_jobs，
+                    # 绕过了「busy 时登记」这一步，所以没抓到。
+                    if self.btn_word is not None:
+                        self.btn_word.set_enabled(bool(self.word_jobs))
                     self.set_progress(0, 1)
                     self._finish(*payload)
         except queue.Empty:
