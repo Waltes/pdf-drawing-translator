@@ -80,6 +80,42 @@ HANGUL_RE = re.compile(r"[\uac00-\ud7af]")
 LATIN_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9\-]*")
 NUM_RE = re.compile(r"\d+(?:[.\-/]\d+)*")
 
+# 复合单位写法：g/cm³、N/mm²、kg/m3、kN·m、kg/m^3。
+# 中文译文里这种标注整体照抄是对的 —— 它是单位，不是没翻干净的英文。
+# 「残留英文」检测会把这些词当成漏译（"g/cm³" 里的 cm 前面没有数字，
+# 走不到「紧跟数字的单位」那条豁免），实测把一句完全正确的话判成不合格。
+_UNIT_EXPR_RE = re.compile(
+    r"[A-Za-z]{1,4}(?:\s*[/·*]\s*[A-Za-z]{1,4})+(?:\s*\^?[23²³])?(?![A-Za-z])")
+
+# 中文数字 → 数值。数字保真校验用：原文 3 个、译文写「三个」不算丢数。
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+_CN_NUM_RUN_RE = re.compile(r"[零〇一二三四五六七八九十百千两]{1,8}")
+
+
+def _cn_int(s):
+    """
+    中文数字串 → 整数（十二 → 12、二十三 → 23、一百二十 → 120）。
+
+    只处理到千位。认不出来的一律返回 None，调用方自己决定要不要放行 ——
+    宁可漏放（退回重译一轮）也不许误放（把丢了的数字当成还在）。
+    """
+    if not s:
+        return None
+    total, cur = 0, 0
+    for ch in s:
+        if ch in _CN_DIGITS:
+            cur = _CN_DIGITS[ch]
+        elif ch in _CN_UNITS:
+            # 「十二」的十前面没有数字，按 1 算；「二十」的十前面是 2
+            total += (cur or 1) * _CN_UNITS[ch]
+            cur = 0
+        else:
+            return None
+    return total + cur
+
+
 # 月份的两种写法对照。日期校验专用 —— 数字保真规则要求「原文有 11，译文就得有 11」，
 # 但中文日期 2026年11月16日 译成 November 16, 2026 是完全正确的英文写法，
 # 里面根本没有「11」这个数字。按纯数字比对会把日期整条判成「数字对不上」，
@@ -108,14 +144,38 @@ _METRIC_TO_MM = {
 _UNIT_CANON = {
     "千米": "km", "公里": "km", "分米": "dm", "厘米": "cm", "毫米": "mm", "米": "m",
 }
+# 单位写法 → 归一化代号。校验层内部只认 mm / kg / km / cm / m 这几个代号，
+# 不管译文用的是符号还是汉字。
+#
+# 为什么必须有这一层：模型（尤其国产模型）在中文译文里会把尺寸写成
+# 「100 毫米」「1.5 千克」，这在中文图纸上完全正常。但校验层的抽取正则
+# 原来只认 mm / kg 两个符号，于是同一句话它看成「译文里一个公制值都没有」，
+# 报出一条「原文有 2 处毫米数值，译文里找不到对应数值，需人工确认」——
+# 译文其实是对的，报告里却多了一条要人核的红字。实测语料 118 处写成 mm、
+# 0 处写成「毫米」，所以这条一直没在真实文件上炸；换模型或换提示词就会露头。
+_UNIT_ALIAS = {
+    "毫米": "mm", "厘米": "cm", "分米": "dm", "米": "m",
+    "千米": "km", "公里": "km",
+    "千克": "kg", "公斤": "kg",
+}
+
+
+def _unit_key(raw):
+    """单位写法（符号 / 汉字 / 大小写混写）→ 归一化代号；认不出的原样小写返回"""
+    u = (raw or "").strip()
+    return _UNIT_ALIAS.get(u, u.lower())
+
+
 # 长的单位名必须排在前面，否则「毫米」会被「米」先吃掉半截。
 # 结尾的 (?![a-z]) 是防「5min」里的 m 被当成米。
 _NUM_UNIT_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(千米|公里|分米|厘米|毫米|米|km|dm|cm|mm|m)(?![a-z])",
     re.IGNORECASE)
-# 译文侧只认英文单位代号
+# 译文侧：英文代号 + 中文写法都认（汉字也入库，比对时走 _unit_key 归一化）。
+# 只补长度/单位别名里有的词，不在这里新增物理量。
 _NUM_UNIT_OUT_RE = re.compile(
-    r"(\d+(?:\.\d+)?)\s*(km|dm|cm|mm|m)(?![a-z])", re.IGNORECASE)
+    r"(\d+(?:\.\d+)?)\s*(千米|公里|分米|厘米|毫米|米|km|dm|cm|mm|m)(?![a-z])",
+    re.IGNORECASE)
 
 # 中文译文里允许保留的计量单位（图纸单位随原图，不翻译）。
 # 只在这些词紧跟数字时才放行，避免把句子里的普通英文单词（如 in）当成单位漏过。
@@ -657,6 +717,21 @@ def _seq_repl(nums, num_re, conv):
     return "".join(out)
 
 
+# 一个数值的写法：带千分位的（1,002 / 2,210 / 12,345.67）或普通的（486 / 4.5）。
+#
+# 千分位必须整体吃进来。只按 \d+(\.\d+)? 抓的话，`1,002 kg` 抓到的是 `002`，
+# 也就是 2 kg —— 复算层拿 2 去比，发现译文写了 1002.44，判「算错数」，
+# 然后**把正确的 1002.44kg 改写成 2.00kg 印到图上**。
+# 2026-11-29 实测：RFQ 第 8 页「54 units, about 1,002 kg (2,210 lb)」出图是
+# 「毛重约 2.00kg」。这比不校验危险得多：客户拿到的是一份重量少 500 倍的图纸。
+_THOU_NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+
+
+def _num_val(text):
+    """数值文本 → Decimal，千分位先去掉（1,002 → 1002）"""
+    return Decimal(str(text).replace(",", "").strip())
+
+
 # 已经带 mm / kg 后缀的数值，用来统一小数位
 #
 # 后置断言为什么只挡小写、而且必须去掉 re.I：
@@ -664,8 +739,14 @@ def _seq_repl(nums, num_re, conv):
 #   没有空格。原来的 (?![A-Za-z]) 会把这类值整个漏掉，校验层就认为
 #   「译文里没有 mm」，误报成漏换算。去掉 re.I 之后 (?![a-z]) 才真的只挡小写，
 #   单位的大小写靠字符类 [mM][mM] 显式覆盖，不依赖忽略大小写。
+#
+# 汉字单位（毫米 / 千克 / 公斤）一起认，理由见 _UNIT_ALIAS 上面那段。
+# 只收与 mm / kg 一比一的写法：厘米、米如果也进来，抽取出来的数就是
+# 厘米、米为单位的数，却拿去和毫米的期望值比对，校验层会把「2.79 米」
+# 「改正」成「2790 米」——比不认更危险。要支持它们得先换算，不在这层做。
 _METRIC_FMT_RE = re.compile(
-    r"(?<![a-z0-9.])(\d+(?:\.\d+)?)(\s*)([mM][mM]|[kK][gG])(?![a-z])")
+    r"(?<![a-z0-9.,])(" + _THOU_NUM + r")(\s*)"
+    r"([mM][mM]|[kK][gG]|毫米|千克|公斤)(?![a-z])")
 
 
 def normalize_metric_format(text):
@@ -686,14 +767,20 @@ def normalize_metric_format(text):
     所以这个函数只管「本来就是小数的值该写几位」，不管「整数要不要变成小数」。
 
     只认紧跟 mm / kg 的数字，DN50、M8×30、Rev E 这些没后缀的代号一律不碰。
+    汉字写法（100 毫米 / 1.5 千克）同样处理，写回时保留原来的汉字，不改成符号 ——
+    译文用什么写法是模型和提示词的事，这一层只管小数位。
     """
-    if not text or ("mm" not in text.lower() and "kg" not in text.lower()):
+    if not text:
+        return text
+    low = text.lower()
+    if ("mm" not in low and "kg" not in low
+            and "毫米" not in text and "千克" not in text and "公斤" not in text):
         return text
 
     def repl(m):
-        unit = m.group(3).lower()
+        unit = _unit_key(m.group(3))
         try:
-            v = Decimal(m.group(1))
+            v = _num_val(m.group(1))
         except Exception:
             return m.group(0)
         # 原文就是整数：原样返回，不补 .00
@@ -1159,8 +1246,8 @@ def _fmt_value(kind, v, mode=UNIT_METRIC):
 # 译文里的英制数值。分数写法（4-1/8"）必须整体吃进来，
 # 否则只抓到 1/8 会把两个值都判成错。
 _IMPERIAL_FMT_RE = re.compile(
-    r"(?<![a-z0-9./\-])"
-    r"(?P<num>\d+(?:\.\d+)?(?:\s*-\s*\d+/\d+)?)(?P<sp>\s*)"
+    r"(?<![a-z0-9.,/\-])"
+    r"(?P<num>" + _THOU_NUM + r"(?:\s*-\s*\d+/\d+)?)(?P<sp>\s*)"
     # 裸 in 必须排除「4 in the box」这种介词用法：后面跟空格 + 小写单词的一律不认。
     # 这和输入侧 IN_ABBR_RE 只认 in. / 全大写 IN 是同一条纪律的两面。
     r"(?P<unit>\"|″|”|''|[iI][nN](?![A-Za-z])(?!\s+[a-z])"
@@ -1193,7 +1280,7 @@ def _extract_metric_values(text, mode=UNIT_METRIC):
         # 磅单独再扫一遍：上面那条正则的 unit 分支只为英寸而写
         for m in _IMPERIAL_LB_RE.finditer(text):
             try:
-                v = Decimal(m.group(1))
+                v = _num_val(m.group(1))
             except Exception:
                 continue
             out.append(("kg", v, m.start(1), m.end(1), m.group(0)))
@@ -1202,15 +1289,19 @@ def _extract_metric_values(text, mode=UNIT_METRIC):
 
     for m in _METRIC_FMT_RE.finditer(text):
         try:
-            v = Decimal(m.group(1))
+            v = _num_val(m.group(1))
         except Exception:
             continue
-        out.append((m.group(3).lower(), v, m.start(1), m.end(1), m.group(0)))
+        # 归一化：译文的「100 毫米」和「100mm」在复算层是同一个值，
+        # 不归一化的话 kind 会是「毫米」，和期望值的 "mm" 分到两组去，
+        # 结果报「译文里找不到对应数值」。单位文本原样留在译文里，不动它。
+        out.append((_unit_key(m.group(3)), v, m.start(1), m.end(1), m.group(0)))
     return out
 
 
 _IMPERIAL_LB_RE = re.compile(
-    r"(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(?:[lL][bB][sS]?|[pP][oO][uU][nN][dD][sS]?)(?![A-Za-z])")
+    r"(?<![a-z0-9.,])(" + _THOU_NUM + r")\s*"
+    r"(?:[lL][bB][sS]?|[pP][oO][uU][nN][dD][sS]?)(?![A-Za-z])")
 
 
 def _metric_tol(kind, expect, mode=UNIT_METRIC):
@@ -2676,7 +2767,8 @@ class Translator:
                 got = float(m.group(1))
             except ValueError:
                 continue
-            want = expect.get(m.group(2).lower())
+            # 汉字单位先归一化：「2790 毫米」也要命中原文的 2.79 米
+            want = expect.get(_unit_key(m.group(2)))
             if want is None:
                 continue
             if abs(got - want) <= max(0.05, abs(want) * 0.001):
@@ -2757,6 +2849,33 @@ class Translator:
                 return True
         return False
 
+    @staticmethod
+    def _cn_numeral_hit(token, out):
+        """
+        原文的数字 token，译文是不是用中文数字写的（3 → 三边 / 三个 / 三面）。
+
+        为什么必须认：模型把 `4-way block pallet` 译成「四面进叉垫块托盘」、
+        把 `on 3 sides` 译成「三边」，都是完全正确的中文写法。数字保真校验
+        却在找 ASCII 的 4 和 3，找不到就判「数字对不上」→ 打回重译 →
+        重译回来的还是这句中文 → 再判不过。几轮之后整条退回英文原文，
+        用户看到的是「这一格根本没翻」。2026-11-29 实测 RFQ 第 2、8 页
+        就是这条在拦，跟模型无关。
+
+        只接受**数值相等**的中文写法：原文 3、译文写「五」照样算丢数。
+        代价是「1」这类小数字可能被句中偶然出现的「一」蒙对（统一、一次），
+        数量为 1 的标注本来也不影响下料，这个误放可以接受。
+        """
+        if not out or not token.isdigit():
+            return False
+        want = int(token)
+        # 前导零（01、007）是编号不是数量，不参与中文数字比对
+        if want > 9999 or token != str(want):
+            return False
+        for run in _CN_NUM_RUN_RE.findall(out):
+            if _cn_int(run) == want:
+                return True
+        return False
+
     def _numbers_preserved(self, src, out, dst="zh"):
         """
         原文里的数字必须一个不少地出现在译文里。
@@ -2826,6 +2945,9 @@ class Translator:
                 # 月份换成英文月名：11月 → November，数字本身不该再出现
                 if self._month_hit(n, v, out):
                     continue
+                # 数量写成中文数字：3 → 三边、4 → 四面进叉
+                if self._cn_numeral_hit(n, out):
+                    continue
                 # 维度缩写写成中文：3D → 三维、2D → 二维，数字本身不该再出现
                 if self._dim_hit(n, v, out):
                     continue
@@ -2853,7 +2975,11 @@ class Translator:
                 # 译文一个汉字都没有：原文本身没有字母（纯符号、纯数字）时允许，
                 # 否则就是没翻
                 return not re.search(r"[A-Za-z]", out)
-            en_words = len(re.findall(r"[A-Za-z]{2,}", out))
+            # 计量单位不算「英文词」：`Q235B / A36，15.88mm（或16.00mm）`
+            # 这种句子汉字只有一两个、单位倒有两个，按原来的数法
+            # en_words(2) > cn_chars(1) 就被判成半中半英。它是标准的中文标注写法。
+            en_words = len([w for w in re.findall(r"[A-Za-z]{2,}", out)
+                            if w.lower() not in UNIT_WORDS])
             cn_chars = len(CJK_RE.findall(out))
             return en_words <= cn_chars
 
@@ -2904,10 +3030,20 @@ class Translator:
         for run in name_runs:
             in_run.update(run.split())
 
+        # 复合单位整体放行：g/cm³、N/mm²、kg/m3、kN·m 里的每个字母都是单位，
+        # 不是没翻的英文。单独算「紧跟数字的单位」挡不住它 ——
+        # g/cm³ 里的 cm 前面是斜杠不是数字，会被判成残留，
+        # 于是「1.15–1.25 g/cm³，模型取 1.20」这种正确译文被退回重译。
+        in_unit = set()
+        for expr in _UNIT_EXPR_RE.findall(out):
+            in_unit.update(t.lower() for t in LATIN_TOKEN_RE.findall(expr))
+
         cn_chars = len(CJK_RE.findall(out))
         kept = 0            # 只数「单个」专有名词，多词专名不参与比例
         counted = set()
         for tok in tokens:
+            if tok.lower() in in_unit:
+                continue
             if tok.lower() in UNIT_WORDS and \
                     re.search(r"\d\s*" + re.escape(tok) + r"(?![A-Za-z])", out, re.I):
                 continue
