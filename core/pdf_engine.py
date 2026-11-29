@@ -659,6 +659,11 @@ wrap_fit = textfit.wrap_fit
 # 再大就会盖到相邻文字或尺寸线上，宁可这处保留原文。
 FIT_MAX_RATIO = 1.4
 
+# 竖排标注最多能借多长的空白（按字号倍数）。竖排的框长就是那串数字的长度，
+# 译文变长很常见（96" → 2438.40mm 是两倍半），而尺寸线上下通常空着。
+# 上限按 6 倍字高定：再长就不像沿着尺寸线写的了，宁可缩字号。
+VERT_BLEED_EM = 6.0
+
 # 字号缩放的两条线，与位图层共用（规则放在 typography，两边各写一份迟早走偏：
 # 同一份图纸里两处一样宽的框会出现两种缩放结果）
 #   SHRINK_FLOOR 优先线 —— 缩到这里就先想办法救（折行），别再往下压
@@ -758,6 +763,51 @@ def _rotated_shift(g, text, size, font, obstacles, skip=(), max_em=2.2):
             return (d.x * k, d.y * k)
         k += step
     return None
+
+
+def _room_below(rect, obstacles, limit):
+    """这条标注正下方到最近文字之间的净空高度，最多按 limit 算。
+
+    竖排文字往下写的（dir 朝下）要用它：和 _room_above 是一个镜面对称的算法，
+    同样的容差理由见那边。
+    """
+    room = limit
+    for r in obstacles:
+        if r.y0 < rect.y1 - 0.5:               # 只算在脚下的
+            continue
+        if r.x1 < rect.x0 - 1 or r.x0 > rect.x1 + 1:
+            continue
+        room = min(room, r.y0 - rect.y1)
+    return max(room, 0.0)
+
+
+def _free_run_along(g, obstacles, limit, page_rect=None):
+    """
+    这条标注从原文末尾继续往前写，还能写多长（沿自己的书写方向）。
+
+    竖排的尺寸标注框长就是那串数字的长度，翻译成中文往往更长
+    （96" 要写成 2438.40mm），按框长算就只有「写不下、保留原文」一条路，
+    可尺寸线上的上下常常是一大片空白。这里量一下这段空白，
+    有就借来用 —— 只在竖排（90°/270°）上做，横排的借法另有一套
+    （_free_run_right），斜排的伸展方向不好判断，不动。
+    """
+    if abs(abs(g.angle) % 180 - 90) > 1.0:
+        return 0.0
+    try:
+        d = pymupdf.Point(1, 0) * pymupdf.Matrix(-g.angle)
+    except Exception:
+        return 0.0
+    if abs(d.y) < 0.9:
+        return 0.0
+    if d.y < 0:                                  # 往上写
+        room = _room_above(g.rect, obstacles, limit)
+        if page_rect is not None:                # 别顶出纸面
+            room = min(room, max(g.rect.y0 - page_rect.y0 - 2.0, 0.0))
+        return room
+    room = _room_below(g.rect, obstacles, limit)
+    if page_rect is not None:
+        room = min(room, max(page_rect.y1 - g.rect.y1 - 2.0, 0.0))
+    return room
 
 
 def text_obstacles(page, extra=()):
@@ -860,7 +910,7 @@ def _free_run_right(rect, obstacles, limit):
     return max(room, 0.0)
 
 
-def plan_group(g, text, obstacles=(), policy=None, skip=()):
+def plan_group(g, text, obstacles=(), policy=None, skip=(), page_rect=None):
     """
     给一条标注排版：单行 / 折两行 / 写不下。
 
@@ -972,6 +1022,26 @@ def plan_group(g, text, obstacles=(), policy=None, skip=()):
                     and size2 >= floor_size - 1e-6 and size2 > size + 1e-3):
                 out["size"] = size2
                 out["bleed"] = room      # 借了右侧多少空间，回调给排版记录
+                return out
+
+    # 竖排同理，只是借的方向改成沿尺寸线上下：把换算后的中文写长一点，
+    # 只要前面是空白就走得通。不这么做的话，`96" fence (72" + 24")`
+    # 这类竖排尺寸标注永远停在「框太窄」，留一行英文英寸在毫米图上 ——
+    # 车间看着单位栏的 mm、读着 96 这个数，比不译更危险。
+    if abs(abs(g.angle) % 180 - 90) <= 1.0:
+        room = _free_run_along(g, obstacles, g.size * VERT_BLEED_EM, page_rect)
+        if room > max(g.size * 0.5, box * 0.15):
+            wide = box + room
+            size2 = fit_font_size(font, text, g.size, wide,
+                                  min_scale=policy.hard_shrink)
+            need2 = font.text_length(text, fontsize=size2)
+            if (need2 <= wide * FIT_MAX_RATIO
+                    and size2 >= floor_size - 1e-6):
+                out["size"] = size2
+                out["bleed"] = room
+                sh = _rotated_shift(g, text, size2, font, obstacles, skip)
+                if sh:
+                    out["shift"] = sh
                 return out
 
     out["fits"] = False
@@ -1092,7 +1162,8 @@ def write_groups(page, entries, obstacles=None, plans=None, skipped=None,
     if plans is None:
         if obstacles is None:
             obstacles = text_obstacles(page, [g.rect for g, _ in entries])
-        plans = [plan_group(g, text, obstacles, policy)
+        plans = [plan_group(g, text, obstacles, policy,
+                            page_rect=page.rect)
                  for g, text in entries if text]
 
     writeable = []
@@ -1656,7 +1727,8 @@ def _rewrite_record(doc, rec, new_text, policy=None):
         # skip 里放的是「马上会被擦掉的东西」：自己那条原文和上一版写的译文。
         # 不排除它们，斜排压字的判定会把上一版当邻居，越挪越远。
         plan = plan_group(obj, new_text, text_obstacles(page, [obj.rect]),
-                          policy, skip=[obj.rect] + list(stale))
+                          policy, skip=[obj.rect] + list(stale),
+                          page_rect=page.rect)
         if not plan["fits"]:
             return False
         _erase_rects(page, stale)
@@ -2251,7 +2323,8 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                     page, [g.rect for g, _t, _s, _l, _k in single_entries])
             if single_entries:
                 for g, txt, src, lang, k in single_entries:
-                    p = plan_group(g, txt, obst, policy)
+                    p = plan_group(g, txt, obst, policy,
+                                   page_rect=page.rect)
                     if not p["fits"]:
                         stat["untranslated"].append((page_no + 1, src))
                         # 框太窄恰恰是最该重译的理由：让模型给个更短的译法，

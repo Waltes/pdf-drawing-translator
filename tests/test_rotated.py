@@ -166,5 +166,46 @@ class TestReviewNorm(unittest.TestCase):
         self.assertNotEqual(review._norm("46°锁紧环"), review._norm("46°锁紧"))
 
 
+class TestVerticalBleed(unittest.TestCase):
+    """
+    竖排尺寸标注：框短、上下空着时，允许沿着尺寸线写长一点。
+
+    不借的话 `96" fence (72" + 24")` 永远停在「框太窄，保留原文」——
+    毫米图上留一行英文英寸，车间照着单位栏的 mm 读 96，比不译更危险。
+    """
+
+    TEXT = "围栏 2438.40mm（1828.80mm + 609.60mm）"
+    PAGE = pymupdf.Rect(0, 0, 792, 612)
+
+    def _group(self):
+        g = PE.TextGroup()
+        g.text = '96" fence (72" + 24")'
+        g.size = 7.4
+        g.angle = 90.0
+        g.dir = (0, -1)
+        g.origin = pymupdf.Point(184.0, 319.8)
+        g.rect = pymupdf.Rect(179.6, 226.4, 189.2, 319.8)
+        return g
+
+    def test_bleeds_into_free_space_above(self):
+        plan = PE.plan_group(self._group(), self.TEXT, [], None,
+                             page_rect=self.PAGE)
+        self.assertTrue(plan["fits"], "上方一片空白却说写不下")
+        self.assertGreater(plan.get("bleed") or 0, 0)
+        self.assertGreaterEqual(plan["size"], 5.0)
+
+    def test_wall_above_blocks_bleed(self):
+        wall = pymupdf.Rect(170, 200, 205, 216)      # 正上方紧挨着一块字
+        plan = PE.plan_group(self._group(), self.TEXT, [wall], None,
+                             page_rect=self.PAGE)
+        self.assertFalse(plan["fits"], "上面压着字还往外写")
+
+    def test_page_edge_blocks_bleed(self):
+        # 页面顶端就在上方几磅处：没有地方写，只能保留原文
+        page = pymupdf.Rect(0, 210, 792, 612)
+        plan = PE.plan_group(self._group(), self.TEXT, [], None, page_rect=page)
+        self.assertFalse(plan["fits"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3044,8 +3044,11 @@ class Translator:
         for tok in tokens:
             if tok.lower() in in_unit:
                 continue
-            if tok.lower() in UNIT_WORDS and \
-                    re.search(r"\d\s*" + re.escape(tok) + r"(?![A-Za-z])", out, re.I):
+            # 计量单位一律放行，不管前面有没有数字。
+            # 中文技术文本里「单位 mm」「厚度 mm」是正常写法，
+            # 原来要求「紧跟数字」才豁免，于是这两条正确译文被判残留英文、
+            # 退回重译，几轮之后整条留在英文（RFQ 第 10 页那两条注记）。
+            if tok.lower() in UNIT_WORDS:
                 continue
             if tok in in_run:
                 # 多词专名整体放行：一个名字算一个单位，不按词数摊进比例里

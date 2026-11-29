@@ -763,6 +763,15 @@ _HAS_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
 _UNIT_WORD = re.compile(
     r"^(?:mm|cm|km|kg|mg|lb|lbs|ft|in|yd|pcs|pc|sets?|thk|dia|od|id|qty|"
     r"rev|typ|ref|std|matl|pcs\.)$", re.I)
+# 标准号：ASTM D412、ISO 9001、GB/T 700、EN 10025、JIS G3101、MIL-STD-810 ……
+# 这些是代号，图上必须原样留着，翻成中文反而是错的（没人认识「美国材料与
+# 试验协会 D412」）。不剥掉的话，RFQ 第 5 页那六条纯标准号会被记进漏译清单，
+# 清单上六条噪音，把真正没翻的地方盖住了。
+_STD_CODE_RE = re.compile(
+    r"(?<![A-Za-z])"
+    r"(?:ASTM|ISO|DIN|EN|JIS|ANSI|ASME|GB|SAE|MIL|UL|IEC|CSA|NF|UNI|SIS"
+    r"|GOST|ISPM|BS|KS|AS|NEN|PN)"
+    r"\s*[-/]?\s*[A-Z]{0,4}\s*-?\s*\d[\w.\-/]*", re.I)
 
 
 def needs_translation(text):
@@ -783,6 +792,9 @@ def needs_translation(text):
     而图上 R5 就是半径 5，一个字符都不能动。
     """
     s = text or ""
+    # 标准号必须先剥：下面的「裸数字」规则会把 D412 里的 412 先吃掉，
+    # 只剩下 "ASTM D"，反而像是没剥干净的两三个字母词。
+    s = _STD_CODE_RE.sub(" ", s)
     s = _NUM_UNIT_TOK.sub(" ", s)
     s = _PLAIN_NUM.sub(" ", s)
     s = _NON_WORD.sub(" ", s)

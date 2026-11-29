@@ -119,5 +119,35 @@ class TestRealParagraph(unittest.TestCase):
             "zh"))
 
 
+class TestStandardCodes(unittest.TestCase):
+    """
+    标准号不是「词」，图上原样保留，也不该进漏译清单。
+
+    RFQ 第 5 页有六条纯标准号（ASTM D412 之类），原来每条都被判成
+    「有英文没翻」，清单上六条噪音把真正没翻的两条长注记盖住了。
+    """
+
+    def test_code_only_has_nothing_to_translate(self):
+        from core import typography
+        for s in ("ASTM D412", "ASTM G154; ASTM D1149", "ASTM D395 B",
+                  "GB/T 700", "ISO 9001", "MIL-STD-810", "DIN 933",
+                  "ISPM-15"):
+            self.assertFalse(typography.needs_translation(s), s)
+
+    def test_code_inside_a_sentence_still_needs_translation(self):
+        from core import typography
+        for s in ("Q235B（GB/T 700）或 ASTM A36，热轧",
+                  "Panel meets ASTM D412 and ISO 9001",
+                  "ISPM-15 heat-treated and stamped.",
+                  "ASTM A36 steel"):
+            self.assertTrue(typography.needs_translation(s), s)
+
+    def test_plain_words_are_not_swallowed(self):
+        # EN / ISO 单独出现时仍是词（缩写），不能被当成标准号吃掉
+        from core import typography
+        self.assertTrue(typography.needs_translation("EN"))
+        self.assertTrue(typography.needs_translation("ISO"))
+
+
 if __name__ == "__main__":
     unittest.main()
