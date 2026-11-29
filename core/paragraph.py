@@ -186,10 +186,13 @@ def join_text(lines):
     return re.sub(r"\s+", " ", out).strip()
 
 
-def _cut_line(text, start, width, font, size):
+def _cut_line(text, start, width, font, size, break_on_word=True):
     """
     从 text[start:] 取一段，宽度不超过 width。
     先按宽度贪心取满，再尽量在标点后退一格，避免把词句切在中间。
+
+    break_on_word=False 时跳过「退到最近空格」这一步（中文没有空格概念，
+    退也退不到；留着这个开关是为了让排版策略能明确表达「这是按字断的行」）。
     """
     n = len(text)
     take = 0
@@ -207,7 +210,7 @@ def _cut_line(text, start, width, font, size):
                 best = i
         if best >= 0:
             take = best + 1
-        elif (seg[-1:].isalpha() and text[start + take].isalpha()):
+        elif (break_on_word and seg[-1:].isalpha() and text[start + take].isalpha()):
             # 英文不能切在词中间。上面那一步只认标点，英文句子没有那么多
             # 标点可退，于是切点常落在词里 —— 客户截图里的「distance bet」
             # /「ween arms」、「the c」/「enterline」都是这么来的，
@@ -219,12 +222,13 @@ def _cut_line(text, start, width, font, size):
     return text[start:start + take], start + take
 
 
-def split_to_lines(text, widths, font, size, last_full=True):
+def split_to_lines(text, widths, font, size, last_full=True, break_on_word=True):
     """
     把整段译文按每行的可用宽度重新断行。
     widths: 每行可用的横向宽度（等于原来那一行英文实际占的宽度）
     last_full=True 时最后一行吃掉剩余全部（老做法，可能会溢出）;
     False 时最后一行也只按自己的宽度切，装不下就留空由调用方缩字号。
+    break_on_word 决定断行时要不要保住完整单词，透传给 _cut_line。
     返回行列表，长度与 widths 相同。
     """
     n = len(widths)
@@ -241,12 +245,13 @@ def split_to_lines(text, widths, font, size, last_full=True):
             w = widths[i]
         else:
             w = max(widths[i], 1e6)
-        seg, pos = _cut_line(text, pos, w, font, size)
+        seg, pos = _cut_line(text, pos, w, font, size, break_on_word)
         out.append(seg.strip())
     return out
 
 
-def fit_paragraph(text, lines, font, base_size, min_scale=0.78):
+def fit_paragraph(text, lines, font, base_size, min_scale=0.78,
+                  break_on_word=True):
     """
     为整段安排字号与断行。
 
@@ -273,10 +278,12 @@ def fit_paragraph(text, lines, font, base_size, min_scale=0.78):
         # 半个页宽，右边几个词直接在版心外，打印出来是断的）。
         # 现在装不下就整段等比缩小，缩到下限还不成才退回老做法 ——
         # 宁可溢出也不能丢字。
-        parts = split_to_lines(text, widths, font, size, last_full=False)
+        parts = split_to_lines(text, widths, font, size, last_full=False,
+                               break_on_word=break_on_word)
         if re.sub(r"\s", "", "".join(parts)) == target:
             return parts, size
         if size <= base_size * min_scale:
             break
         size *= 0.94
-    return split_to_lines(text, widths, font, size), size
+    return split_to_lines(text, widths, font, size,
+                          break_on_word=break_on_word), size

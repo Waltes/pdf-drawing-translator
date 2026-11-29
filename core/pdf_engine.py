@@ -19,6 +19,7 @@ import pymupdf
 
 from . import image_text
 from . import i18n
+from . import layout_policy
 from . import paragraph as paragraph_mod
 from . import textfit
 from . import typography
@@ -715,7 +716,7 @@ def _free_run_right(rect, obstacles, limit):
     return max(room, 0.0)
 
 
-def plan_group(g, text, obstacles=()):
+def plan_group(g, text, obstacles=(), policy=None):
     """
     给一条标注排版：单行 / 折两行 / 写不下。
 
@@ -723,12 +724,17 @@ def plan_group(g, text, obstacles=()):
     fits=False 表示无论怎么排都写不下，调用方**必须保留原文** ——
     擦了又写不上，原位就成一块空白，比「这里没翻译」糟得多。
 
+    policy 是排版策略（core/layout_policy.py）：能不能借右侧空白、能不能折行、
+    保底字号下限这些，中译英和英译中该不一样。不传就用默认策略，
+    默认值逐项等于这套逻辑原来的写死取值，所以老调用点行为不变。
+
     判断顺序是「先看实际宽度」，不看字号数字：
     fit_font_size 有 0.62 的字号下限，极端窄框里它返回的字号看着不小，
     实际写出来却溢出两倍（SledBox 的 v1 那格就是这么坏的 ——
     7.9pt 的框写 6.2pt 的字，实际宽 16pt）。所以这里一律按算完的
     实际宽度判，字号只是中间量。
     """
+    policy = policy or layout_policy.DEFAULT_POLICY
     font = font_for(text)
     # 可排版长度：竖排（90°/270°）的文字沿纵向伸展，其余按横向宽度算。
     # 这里不能用 abs(angle) >= 0.5 一刀切 —— 180° 是「倒着写的横排」，
@@ -746,7 +752,7 @@ def plan_group(g, text, obstacles=()):
     # 中英之间留半个字的空隙是中文排版的通行做法，但它会占宽。
     # 所以只在「加了还放得下」时才加 —— 窄框里先保证塞得进去，
     # 空隙是锦上添花，不能为了好看把一整条挤成写不下。
-    spaced = typography.space_cjk_latin(text)
+    spaced = typography.space_cjk_latin(text) if policy.add_cjk_latin_space else text
     if spaced != text and box > 0:
         try:
             if (font.text_length(spaced, fontsize=g.size)
@@ -760,11 +766,13 @@ def plan_group(g, text, obstacles=()):
     if box <= 0:
         return out
 
-    size = fit_font_size(font, text, g.size, box, min_scale=SHRINK_HARD)
+    size = fit_font_size(font, text, g.size, box, min_scale=policy.hard_shrink)
     need = font.text_length(text, fontsize=size)
     single_ok = need <= box * FIT_MAX_RATIO
     # 这条标注允许缩到的最小字号（原字号与可读下限取小，见 typography.readable_floor）
-    floor_size = typography.readable_floor(g.size)
+    # 两个比例都从策略里取：译成中文时笔画密，下限该比译成英文高。
+    floor_size = typography.readable_floor(
+        g.size, policy.hard_shrink, policy.min_readable)
 
     # 折行是「候选方案」，不是必经步骤：只有它写得出**比单行更大**的字号时才用。
     # 早先无条件优先折行，出现过「折成一行、字号还更小」的荒唐结果 ——
@@ -772,7 +780,8 @@ def plan_group(g, text, obstacles=()):
     #
     # 什么时候值得试：字号已经掉到优先线以下（说明被压得厉害），
     # 或者干脆超框 1.4 倍写不进去。
-    if abs(g.angle) < 0.5 and (size < g.size * SHRINK_FLOOR or not single_ok):
+    if (policy.allow_wrap and abs(g.angle) < 0.5
+            and (size < g.size * policy.soft_shrink or not single_ok)):
         # 可用高度 = 自己这行的高度 + 上方净空（封顶 2 倍字高：
         # 再往上的空间多半已经越过了表格线，占用会压到别的格子）
         room = min(g.rect.height + _room_above(g.rect, obstacles, 3.0 * g.size),
@@ -793,7 +802,7 @@ def plan_group(g, text, obstacles=()):
     if single_ok and size >= floor_size - 1e-6:
         # 缩到优先线以下、折行又救不回来的，仍然写进去 —— 字偏小但读得出，
         # 比留着原文让人再手工补一遍强。这类要记下来，让用户知道哪几处偏小。
-        if size < g.size * SHRINK_FLOOR:
+        if size < g.size * policy.soft_shrink:
             out["small"] = True
         out["size"] = size
         return out
@@ -801,11 +810,16 @@ def plan_group(g, text, obstacles=()):
     # 单行写不下、折行也救不回来 —— 最后试一次「往右边空白处写」。
     # 只对横排做（竖排的伸展方向是纵向，借横向空白没意义），
     # 而且只在右侧净空够宽时做：净空不到框宽一半，借了也还是写不下。
-    if abs(g.angle) < 0.5:
-        room = _free_run_right(g.rect, obstacles, limit=g.size * 8)
+    # 中译英才真需要这一招：英文通常是中文的两到四倍长，二十来磅宽的表格格里
+    # 怎么缩字号都装不下。英译中不借 —— 中文更短，格子本来就够，借了反而
+    # 把标签甩到很远的地方，看着像排错了。借不借由策略按语言方向给。
+    if policy.allow_bleed_right and abs(g.angle) < 0.5:
+        room = _free_run_right(g.rect, obstacles,
+                               limit=g.size * policy.bleed_limit_em)
         wide = box + room
-        if room > max(box * 0.5, g.size):
-            size2 = fit_font_size(font, text, g.size, wide, min_scale=SHRINK_HARD)
+        if room > max(box * policy.bleed_min_ratio, g.size):
+            size2 = fit_font_size(font, text, g.size, wide,
+                                  min_scale=policy.hard_shrink)
             need2 = font.text_length(text, fontsize=size2)
             if (need2 <= wide * FIT_MAX_RATIO
                     and size2 >= floor_size - 1e-6 and size2 > size + 1e-3):
@@ -818,7 +832,7 @@ def plan_group(g, text, obstacles=()):
     return out
 
 
-def write_paragraph(page, lines, new_text, out_layout=None):
+def write_paragraph(page, lines, new_text, out_layout=None, policy=None):
     """
     整段译文写回：按原来的行数、每行宽度重新断行，再逐行放回原来的 baseline。
 
@@ -859,7 +873,10 @@ def write_paragraph(page, lines, new_text, out_layout=None):
             return (paragraph_mod.join_text(lines), new_text,
                     round(size, 1) != round(g.size, 1))
 
-    parts, size = paragraph_mod.fit_paragraph(new_text, lines, font, lines[0].size)
+    # 断行单位从策略取：英文按词断（不许切开 bet|ween），中文按字断。
+    policy = policy or layout_policy.DEFAULT_POLICY
+    parts, size = paragraph_mod.fit_paragraph(new_text, lines, font, lines[0].size,
+                                              break_on_word=policy.break_on_word)
 
     used = []
     for g, seg in zip(lines, parts):
@@ -881,7 +898,8 @@ def write_paragraph(page, lines, new_text, out_layout=None):
             round(size, 1) != round(lines[0].size, 1))
 
 
-def write_groups(page, entries, obstacles=None, plans=None, skipped=None):
+def write_groups(page, entries, obstacles=None, plans=None, skipped=None,
+                 policy=None):
     """
     把译文写回原位。
     entries: [(TextGroup, 新文字), ...]
@@ -901,7 +919,7 @@ def write_groups(page, entries, obstacles=None, plans=None, skipped=None):
     if plans is None:
         if obstacles is None:
             obstacles = text_obstacles(page, [g.rect for g, _ in entries])
-        plans = [plan_group(g, text, obstacles)
+        plans = [plan_group(g, text, obstacles, policy)
                  for g, text in entries if text]
 
     writeable = []
@@ -1382,7 +1400,7 @@ def _metric_items(hint_obj):
     return warn, soft, notice
 
 
-def _rewrite_record(doc, rec, new_text):
+def _rewrite_record(doc, rec, new_text, policy=None):
     """
     把一条打回的记录在原位重写一遍，成功返回 True。
 
@@ -1439,7 +1457,7 @@ def _rewrite_record(doc, rec, new_text):
         if rec.get("kind") == "para":
             _erase_rects(page, stale)
             lay = {}
-            write_paragraph(page, obj, new_text, out_layout=lay)
+            write_paragraph(page, obj, new_text, out_layout=lay, policy=policy)
             inks = [r for r in (rec.get("rect"),) if r is not None]
             for g, seg in (lay.get("parts") or []):
                 ir = _ink_rect(font_for(seg), [seg],
@@ -1453,7 +1471,7 @@ def _rewrite_record(doc, rec, new_text):
         # 单条标注：**先算能不能写进去，再决定动不动手**。
         # 顺序反了就是一块白斑 —— 擦完才发现新译文还是塞不下，
         # 而原文字已经没了，页面上什么都不剩。
-        plan = plan_group(obj, new_text, text_obstacles(page, [obj.rect]))
+        plan = plan_group(obj, new_text, text_obstacles(page, [obj.rect]), policy)
         if not plan["fits"]:
             return False
         _erase_rects(page, stale)
@@ -1544,7 +1562,7 @@ def _drop_metric(owner, page, src):
         pass
 
 
-def _retry_batch(doc, targets, retranslate, round_no, marks):
+def _retry_batch(doc, targets, retranslate, round_no, marks, policy=None):
     """
     执行一轮定向重译：只重翻被复核打回的那几条，返回真正写成多少条。
 
@@ -1569,7 +1587,7 @@ def _retry_batch(doc, targets, retranslate, round_no, marks):
         plain = []
         for rec, _issue in group:
             if rec.get("kind") == "decl":
-                if _rewrite_record(doc, rec, rec.get("out") or ""):
+                if _rewrite_record(doc, rec, rec.get("out") or "", policy):
                     written += 1
                 continue
             plain.append((rec, _issue))
@@ -1600,7 +1618,7 @@ def _retry_batch(doc, targets, retranslate, round_no, marks):
             if new == (rec.get("out") or "").strip():
                 # 模型给了与上一版一字不差的译文，再重试也是同一句，别浪费轮次
                 continue
-            if not _rewrite_record(doc, rec, new):
+            if not _rewrite_record(doc, rec, new, policy):
                 continue
             rec["out"] = new
             mark = rec.get("mark")
@@ -1644,7 +1662,7 @@ def _prune_untranslated(stat, fixes):
 
 
 def _review_with_retries(doc, marks, stat, fixes, hint_obj, dst_hint,
-                         progress=None):
+                         progress=None, policy=None):
     """
     复核 → 不过就打回重译 → 再复核，直到通过、改不动、或轮次用尽。
 
@@ -1708,7 +1726,8 @@ def _review_with_retries(doc, marks, stat, fixes, hint_obj, dst_hint,
             history[-1] += "（翻译器不支持定向重译）"
             break
 
-        got = _retry_batch(doc, targets, retranslate, round_no, marks)
+        got = _retry_batch(doc, targets, retranslate, round_no, marks,
+                           policy=policy)
         history[-1] += f"，写成 {got} 处"
         if progress:
             # 复核这段不推进页码进度条，但必须把消息吐出去 ——
@@ -1737,7 +1756,8 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                 render_preview=True, translate_batch=None, scan_images=True,
                 stats_out=None, annotate_path=None, unit_mode=UNIT_METRIC,
                 ocr_full_pages=False, verify=True, dst_lang=None,
-                reviewer=None, detect_outlined=True, doc_type=DOC_DRAWING):
+                reviewer=None, detect_outlined=True, doc_type=DOC_DRAWING,
+                policy=None, src_lang=None):
     """
     处理整份 PDF。
     translate_fn(text, lang) -> str      逐条翻译（兼容旧用法）
@@ -1782,6 +1802,13 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                                          整个失效（界面是中文、产出是英文时，
                                          页面上所有汉字都不会被判成残留）。
                                          所以调用方**应当显式传**。
+    src_lang                             源语言，只用来取排版策略（中译英和
+                                         英译中的版面打法不一样）。可能是 "auto"，
+                                         认不出来就按默认策略排 —— 默认值等于
+                                         改动前的行为，不会因为缺这个参数变差。
+    policy                               显式指定排版策略（core/layout_policy.py），
+                                         传了就不再按方向推。主要给测试用：
+                                         同一份输入换两套策略，验证参数真被读取。
     reviewer                             翻译器实例，语义抽查要用。同 dst_lang，
                                          显式传最稳，别指望从 translate_batch 上反推。
     detect_outlined                      逐页查一遍「转曲文字」：导出时被转成
@@ -1841,6 +1868,13 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
     # 非中文产出（含日/德/法这些没有词表的目标语）一律写英文声明：
     # 收图的人看不懂中文，英文至少是图纸通用语
     doc_lang = "zh" if dst_hint == "zh" else ("en" if dst_hint else i18n.get_lang())
+
+    # 排版策略按语言方向取：中译英和英译中的版面冲突是反的（译文变长 vs 变短），
+    # 该不该借右侧空白、保底字号下限多少，两个方向不该共用一套。
+    # 目前策略表里 DIRECTIONAL_ENABLED=False，两个方向拿到同一套默认值，
+    # 所以这行不改变任何输出；开关打开后才按方向分化。
+    # src_lang 可能是 "auto"（源语言由翻译层逐条判断）或 None，认不出来就退回默认。
+    policy = policy or layout_policy.policy_for(src_lang, dst_hint or doc_lang)
 
     # 换算产生的译文按页留档，最后用来画荧光笔标注
     converted_texts = {}
@@ -2032,7 +2066,7 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                     page, [g.rect for g, _t, _s, _l, _k in single_entries])
             if single_entries:
                 for g, txt, src, lang, k in single_entries:
-                    p = plan_group(g, txt, obst)
+                    p = plan_group(g, txt, obst, policy)
                     if not p["fits"]:
                         stat["untranslated"].append((page_no + 1, src))
                         # 框太窄恰恰是最该重译的理由：让模型给个更短的译法，
@@ -2064,7 +2098,8 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                 for p, txt, src, lang in para_entries:
                     lay = {}
                     all_report.append((page_no + 1,) +
-                                      write_paragraph(page, p, txt, out_layout=lay))
+                                      write_paragraph(page, p, txt, out_layout=lay,
+                                                      policy=policy))
                     stat["translated"] += 1
                     # 整段占的是一组行，取并集当作回读区域
                     pr = pymupdf.Rect(p[0].rect)
@@ -2092,7 +2127,7 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                     # 又可能因为页面已经擦过而算出不同的可用空间
                     page_report = write_groups(
                         page, [(it["g"], it["text"]) for it in single_plans],
-                        plans=single_plans)
+                        plans=single_plans, policy=policy)
                     all_report.extend((page_no + 1,) + r for r in page_report)
                     stat["translated"] += len(page_report)
                     for it in single_plans:
@@ -2230,7 +2265,8 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
     # 而不是让程序替他决定「没有就不给」。
     if verify:
         review, unresolved = _review_with_retries(
-            doc, marks, stat, fixes, hint_obj, dst_hint, progress=progress)
+            doc, marks, stat, fixes, hint_obj, dst_hint, progress=progress,
+            policy=policy)
         stat["review"] = review
         stat["review_unresolved"] = bool(unresolved)
         if unresolved and progress:

@@ -224,7 +224,7 @@ FRAME_PAD_EM = 1.0
 TITLE_CLEAR_EM = 0.35
 
 
-def readable_floor(base_size):
+def readable_floor(base_size, shrink_hard=SHRINK_HARD, min_readable=MIN_READABLE):
     """
     这条标注允许缩到的最小字号。
 
@@ -232,10 +232,13 @@ def readable_floor(base_size):
       · 原文本就是 4pt 的小注 —— 译文保持原大小就行，不该因为不到 5.5 被拒；
       · 原文是 16pt 的标题 —— 也不许缩到 5.5 以下，低于这个就印不出来。
     所以门槛 = min(原字号, max(可读下限, 原字号 × 保底比例))。
+
+    两个比例都留了参数：中文笔画密，译成中文时这几个值应该比译成英文高，
+    由排版策略（core/layout_policy.py）按语言方向给。不传就是原来的值。
     """
     if not base_size or base_size <= 0:
-        return MIN_READABLE
-    return min(base_size, max(MIN_READABLE, base_size * SHRINK_HARD))
+        return min_readable
+    return min(base_size, max(min_readable, base_size * shrink_hard))
 
 
 def is_wide(ch):
