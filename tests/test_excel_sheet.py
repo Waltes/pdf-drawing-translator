@@ -13,6 +13,7 @@ from unittest import mock
 
 from openpyxl import Workbook, load_workbook
 
+from core import i18n
 from excel_sheet import ExcelSheetMixin, XLS_SHEET
 from xcore import engine, guard
 
@@ -69,11 +70,19 @@ class SheetMixinTest(unittest.TestCase):
         wb.save(self.path)
 
     def test_direction_mapping(self):
-        """中英互译映射到引擎方向；其他语种组合明确返回空，不悄悄猜。"""
+        """中英互译直接映射；自动识别按目标语言反推；小语种明确不支持。
+
+        自动识别→中文是 PDF 页的默认设置，方向两表共用。这里必须能映射出
+        引擎方向，否则用户切到 Excel 页按下开始转换会毫无反应。
+        """
         self.assertEqual(guard.EN2ZH, Host("en", "zh")._sheet_direction())
         self.assertEqual(guard.ZH2EN, Host("zh", "en")._sheet_direction())
-        self.assertIsNone(Host("auto", "en")._sheet_direction())
+        self.assertEqual(guard.EN2ZH, Host("auto", "zh")._sheet_direction())
+        self.assertEqual(guard.ZH2EN, Host("auto", "en")._sheet_direction())
+        with mock.patch.object(i18n, "auto_target", return_value="zh"):
+            self.assertEqual(guard.EN2ZH, Host("auto", "auto")._sheet_direction())
         self.assertIsNone(Host("zh", "ja")._sheet_direction())
+        self.assertIsNone(Host("ja", "zh")._sheet_direction())
 
     def test_worker_produces_output_and_report(self):
         """一份表格跑完：译文、清单、完成消息都要有，方向同步不能清缓存。"""
@@ -99,6 +108,63 @@ class SheetMixinTest(unittest.TestCase):
         self.assertNotIn("doc_type", h.translator.calls[0])
         self.assertEqual("metric", h.translator.calls[0].get("units"))
         self.assertFalse(h.translator.calls[0].get("save"))
+
+    def test_auto_source_resolves_in_real_translator(self):
+        """真实内核在「自动识别→中文」下会按英文格去翻，不是空跑。
+
+        工作表把方向映射成 EN2ZH 后，送给 translate_many 的 hint 是 "en"；
+        内核 src_lang="auto" 时信这个 hint，才真的产出中文译文。
+        """
+        from core.translate import Translator
+        tr = Translator.__new__(Translator)
+        tr.src_lang, tr.dst_lang = "auto", "zh"
+        self.assertEqual(("en", "zh"), tr._resolve("en"))
+        self.assertIsNone(tr._resolve("zh")[1])   # 已是中文的格不送翻
+
+    def _start_host(self, src, dst):
+        """给 _start_xlsx 用的假界面：按钮、日志换成 Mock，不建 Tk 控件。"""
+        h = Host(src, dst)
+        h.busy = False
+        h.files = [self.path]
+        h._say = mock.Mock()
+        h.btn = mock.Mock()
+        h.log = mock.Mock()
+        return h
+
+    def test_start_xlsx_unsupported_direction_warns(self):
+        """小语种方向：弹窗提示，后台线程不启动，按钮状态不变。"""
+        h = self._start_host("zh", "ja")
+        with mock.patch("excel_sheet._warn_user") as warn, \
+                mock.patch("excel_sheet.threading.Thread") as thread:
+            h._start_xlsx()
+        self.assertTrue(warn.called)
+        self.assertFalse(thread.called)
+        self.assertFalse(h.busy)
+        h._say.assert_called()
+
+    def test_start_xlsx_default_auto_direction_runs(self):
+        """截图里的默认设置（自动识别→中文）必须真的起线程并带上语言快照。"""
+        h = self._start_host("auto", "zh")
+        with mock.patch("excel_sheet.threading.Thread") as thread:
+            h._start_xlsx()
+        self.assertTrue(thread.called)
+        args = thread.call_args.kwargs["args"]
+        self.assertEqual(guard.EN2ZH, args[1])
+        self.assertEqual(("auto", "zh"), args[2:4])
+        self.assertTrue(h.busy)
+        # 推断结果要写进日志，不能闷头按猜出来的方向跑
+        self.assertTrue(any("英文→中文" in str(c) for c in h._say.call_args_list))
+
+    def test_worker_start_failure_is_logged(self):
+        """批次还没开始逐份处理就异常：日志里要有原因，不能静默结束。"""
+        h = Host()
+        h.translator.set_direction = mock.Mock(side_effect=RuntimeError("方向同步失败"))
+        h._xlsx_worker([self.path], guard.EN2ZH, "en", "zh")
+        msgs = h._messages()
+        self.assertTrue([p for k, p in msgs if k == "log" and p[1] == "err"])
+        self.assertTrue([p for k, p in msgs if k == "done"])
+        self.assertFalse(os.path.exists(
+            os.path.join(self.tmp.name, "【中文】询价信息.xlsx")))
 
     def test_rejected_file_stops_when_user_declines(self):
         """预检命中未验证部件：用户点否就停，不产出文件，但完成消息照发。"""

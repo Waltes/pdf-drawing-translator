@@ -621,8 +621,15 @@ EN = {
     "还没有生成译文，先转换一次。": "Nothing has been produced yet. Run a conversion first.",
     "打不开这个位置：": "Cannot open this location: ",
     "还没有文件。先拖一份 Excel 表格进来。": "No files yet. Drop an Excel workbook here first.",
-    "表格翻译目前支持中文与英文互译，请先在「翻译方向」里切换。":
-        "Worksheet translation supports Chinese and English only. Change the translation direction first.",
+    "表格翻译目前只支持中文与英文互译，请在「翻译方向」里改选中文或英文。":
+        "Worksheet translation supports Chinese and English only. Choose Chinese or English in Translation direction.",
+    "翻译方向不支持": "Unsupported translation direction",
+    "还没有文件": "No files yet",
+    "自动识别按目标语言推断，本轮按中文→英文处理。":
+        "Auto-detect uses the target language: this run is Chinese to English.",
+    "自动识别按目标语言推断，本轮按英文→中文处理。":
+        "Auto-detect uses the target language: this run is English to Chinese.",
+    "表格转换启动失败：": "Worksheet conversion failed to start: ",
     "仍然处理": "Process anyway",
     "原件不会被改动，是否仍然处理？": "The source file will not be changed. Process anyway?",
     "已停止处理：": "Stopped: ",

@@ -27,6 +27,20 @@ PDF_SHEET = "pdf"
 XLS_SHEET = "xlsx"
 
 
+def _warn_user(title, message, parent=None):
+    """主线程弹一个用户看得见的提示框。
+
+    日志区在窗口底部，窗口稍高就被挤出视野。方向不支持这类拦截如果只写
+    一行日志，用户按下「开始转换」后按钮不变、进度不动，看起来就是程序坏了。
+    """
+    try:
+        from tkinter import messagebox
+        messagebox.showwarning(title, message, parent=parent)
+    except Exception:
+        # 无图形组件的环境（离线测试）里静默退回日志，不拖垮调用方
+        pass
+
+
 class ExcelSheetMixin:
     """提供第二张工作表所需的全部行为，App 多重继承它。"""
 
@@ -139,27 +153,55 @@ class ExcelSheetMixin:
     def _sheet_direction(self):
         """把共用的源/目标语言下拉翻译成引擎认识的方向。
 
-        表格引擎第一版只做中英互译；选了自动识别或小语种时明确告诉用户
-        要切方向，不悄悄按英语处理（那样会把中文备注整片翻错）。
+        源语言「自动识别」按目标语言反推：目标中文 → 英文译中文，目标英语 →
+        中文译英语。这一条不能省：方向是两张表共用的，PDF 页默认「自动识别
+        → 中文」，用户切到 Excel 页不会特意改设置，早期版本在这里直接返回，
+        只在窗口底部日志写一行，按下「开始转换」看起来像完全没反应。
+
+        目标语言是「自动」时按系统语言解析，和 PDF 页的口径一致。小语种仍
+        明确不支持：判定器只认中英，硬猜会把整张表的文字判错。
         """
         src, dst = self.sel_src.get(), self.sel_dst.get()
+        if dst == "auto":
+            dst = i18n.auto_target()
         if src == "zh" and dst == "en":
             return guard.ZH2EN
         if src == "en" and dst == "zh":
             return guard.EN2ZH
+        if src == "auto":
+            if dst == "en":
+                return guard.ZH2EN
+            if dst == "zh":
+                return guard.EN2ZH
         return None
+
+    def _sheet_direction_note(self, direction):
+        """自动识别是推断出来的，把推断结果明写给用户，不闷头跑。"""
+        if direction is None or self.sel_src.get() != "auto":
+            return ""
+        return (T("自动识别按目标语言推断，本轮按中文→英文处理。")
+                if direction == guard.ZH2EN else
+                T("自动识别按目标语言推断，本轮按英文→中文处理。"))
 
     def _start_xlsx(self):
         """Excel 页的「开始转换」：校验方向，然后起后台线程。"""
         if self.busy:
             return
         if not self.files:
-            self._say(T("还没有文件。先拖一份 Excel 表格进来。"), "warn")
+            msg = T("还没有文件。先拖一份 Excel 表格进来。")
+            self._say(msg, "warn")
+            _warn_user(T("还没有文件"), msg, getattr(self, "win", None))
             return
         direction = self._sheet_direction()
         if direction is None:
-            self._say(T("表格翻译目前支持中文与英文互译，请先在「翻译方向」里切换。"), "warn")
+            msg = T("表格翻译目前只支持中文与英文互译，请在「翻译方向」里改选中文或英文。")
+            self._say(msg, "warn")
+            _warn_user(T("翻译方向不支持"), msg, getattr(self, "win", None))
             return
+
+        # 语言下拉是 Tk 控件，只能在主线程读。把值快照传给 worker，
+        # 后台线程不再碰界面控件（Tk 不是线程安全的）。
+        src, dst = self.sel_src.get(), self.sel_dst.get()
 
         self.busy = True
         self.btn.set_enabled(False)
@@ -168,12 +210,18 @@ class ExcelSheetMixin:
         self.log.delete("1.0", "end")
         self.log.config(state="disabled")
         self._say(i18n.fmt("开始处理 {n} 个文件", n=len(self.files)) + "\n", "hi")
+        note = self._sheet_direction_note(direction)
+        if note:
+            self._say(note, "dim")
         threading.Thread(target=self._xlsx_worker,
-                         args=(list(self.files), direction),
+                         args=(list(self.files), direction, src, dst),
                          daemon=True).start()
 
-    def _xlsx_worker(self, batch, direction):
-        """后台逐份翻译。所有界面动作都走 msg_q 回主线程，Tk 不是线程安全的。"""
+    def _xlsx_worker(self, batch, direction, src=None, dst=None):
+        """后台逐份翻译。所有界面动作都走 msg_q 回主线程，Tk 不是线程安全的。
+
+        src / dst 是主线程读好的语言快照；留空时回退读下拉，供离线测试直调。
+        """
         total, ok = len(batch), 0
         last_dir, last_csv = "", ""
         try:
@@ -182,9 +230,10 @@ class ExcelSheetMixin:
             # 刻意不传 doc_type：换文档类型会清空翻译缓存、重建术语库，
             # 翻一次表格就把 PDF 页攒的缓存抹掉，代价太大。
             # save=False：方向用户已选好并存过盘，这里只做热同步。
-            self.translator.set_direction(src=self.sel_src.get(),
-                                          dst=self.sel_dst.get(),
-                                          units=UNIT_METRIC, save=False)
+            self.translator.set_direction(
+                src=src if src is not None else self.sel_src.get(),
+                dst=dst if dst is not None else self.sel_dst.get(),
+                units=UNIT_METRIC, save=False)
             for idx, path in enumerate(batch, 1):
                 name = os.path.basename(path)
                 self.msg_q.put(("log", ("── " + name, "accent")))
@@ -235,6 +284,11 @@ class ExcelSheetMixin:
                         T("这份文件处理失败，原件未改动：") + name + "\n"
                         + traceback.format_exc(limit=3), "err")))
                 self.msg_q.put(("progress", (idx, total)))
+        except Exception:
+            # 批次在逐份处理之前就炸了（典型是方向同步失败）：必须把原因写回
+            # 日志，否则按钮一闪就复位、日志空着，用户又一次看到「点了没反应」。
+            self.msg_q.put(("log", (T("表格转换启动失败：") + "\n"
+                                    + traceback.format_exc(limit=3), "err")))
         finally:
             self.msg_q.put(("strip", None))
             self.msg_q.put(("done", ("__xlsx__", ok, total, last_dir, last_csv)))
