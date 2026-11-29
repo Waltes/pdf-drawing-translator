@@ -383,9 +383,15 @@ def _outlined_from_image(rgb, zoom, known):
                            max(xs) / zoom, max(ys) / zoom)
         if box.is_empty:
             continue
-        # 和文字层已有的词重叠 = 同一处文字被重复识别，不是转曲字
-        if any((w & box).get_area() > OUTLINE_KNOWN_OVERLAP * box.get_area()
-               for w in known):
+        # 和文字层已有的词重叠 = 同一处文字被重复识别，不是转曲字。
+        #
+        # 必须按**整框被覆盖的比例**算，不能逐个词去比：OCR 常常把一整行
+        # 读成一块（RFQ 的页眉就是），文字层里却是十个词，每个词只占这框的
+        # 一成多，谁都够不着 0.35 的门槛 —— 于是这一行被判成转曲字，
+        # 又被翻译了一遍，页面上就出现两版中文叠着（RFQ 第 2~9 页那位）。
+        # 词与词之间不会互相重叠，直接求和就是并集面积。
+        covered = sum((w & box).get_area() for w in known)
+        if covered > OUTLINE_KNOWN_OVERLAP * box.get_area():
             continue
         # 同一处被切成两半时留更长的那个
         dup = False

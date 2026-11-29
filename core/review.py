@@ -71,9 +71,18 @@ def _is_leftover(text, dst_lang):
     return bool(_CJK.search(text))
 
 
+# 各种「间隔号」写法。译文里写的是 ·（U+00B7），字装进中文字体、
+# 再从页面上抽回来时会变成 ∙（U+2219）或 ・（U+30FB）——
+# 字面上是同一个点，比对时当成同一个字符，否则复核会判「原位空白」，
+# 白白打回重译（BR-01 第 3、5 页那两处就是这么误报的）。
+_DOT_FOLD = str.maketrans({"\u2022": "\u00b7", "\u2219": "\u00b7",
+                           "\u22c5": "\u00b7", "\u30fb": "\u00b7",
+                           "\uff65": "\u00b7", "\u2027": "\u00b7"})
+
+
 def _norm(s):
-    """去掉所有空白再比：PDF 抽出来的文字断行、加空格的情况太多"""
-    return re.sub(r"\s+", "", s or "")
+    """去掉所有空白、抹平标点变体再比：PDF 抽出来的文字断行、换字形的情况太多"""
+    return re.sub(r"\s+", "", (s or "").translate(_DOT_FOLD))
 
 
 def fix_key(page, src):

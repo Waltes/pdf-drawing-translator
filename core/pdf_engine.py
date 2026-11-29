@@ -487,18 +487,22 @@ def _int_to_rgb(c):
     return ((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255
 
 
-def _ink_rect(font, texts, size, origin, angle=0.0):
+def _ink_quad(font, texts, size, origin, angle=0.0):
     """
-    这一笔字实际会占到的矩形。
+    这一笔字实际会占到的四边形（按基线方向算，斜排也准）。
 
-    为什么要单独算：擦除和回读都只认原框（TextGroup.rect），但写入是允许
-    适度溢出的 —— 单行最多可以写到框宽的 1.4 倍（FIT_MAX_RATIO），
-    折行时第二行贴着原基线往上叠。按原框擦，上一版溢出的那一截就擦不掉，
-    打回重写时新旧两版叠在一起，页面上留下半截旧词（实测残留过一个 H）；
-    按原框回读，溢出的部分也读不到，写好的会被误判成空白块。
+    为什么不能只给外包矩形：38° 的斜排文字，外包矩形的左上角是一块
+    空白三角，拿它去判「有没有压到上面的字」必然误报 —— 源文件里
+    那条 108" pivot to pivot 就是这么被算成压住 sits on the extender's
+    bottom rail 的，实际两行根本没碰。判压字必须按真实字形范围。
 
-    返回 Rect；算不出来返回 None（调用方按原框处理即可）。
+    返回 [P0, P1, P2, P3]（基线起点 → 右上 → 右下 → 左下），算不出来返回 None。
     """
+    return _ink_corners(font, texts, size, origin, angle)
+
+
+def _ink_corners(font, texts, size, origin, angle=0.0):
+    """四角 + 宽高的底层实现，_ink_quad / _ink_rect 共用，避免算两遍。"""
     if not texts:
         return None
     try:
@@ -513,21 +517,44 @@ def _ink_rect(font, texts, size, origin, angle=0.0):
     # 折行的第一行在基线之上 (n-1) 个行距处，占高要一起算进去
     lift = (len(texts) - 1) * size * WRAP_LINE_LEAD
     w = max(w, 0.5)
+    asc += lift
 
     if abs(angle) < 0.5:
-        return pymupdf.Rect(origin.x, origin.y - asc - lift,
-                            origin.x + w, origin.y - desc)
-
-    # 旋转标注：把四个角绕 origin 转过去，再取包围盒。
-    # 与写入时的 morph=(origin, Matrix(angle)) 是同一个变换，差一个方向都不行。
+        pts = [pymupdf.Point(origin.x, origin.y - asc),
+               pymupdf.Point(origin.x + w, origin.y - asc),
+               pymupdf.Point(origin.x + w, origin.y - desc),
+               pymupdf.Point(origin.x, origin.y - desc)]
+        return pts
+    # 方向要取反：写入用的 morph=(origin, Matrix(angle)) 画出来的字，
+    # 朝向正好是 Matrix(angle) 的逆（PyMuPDF 里 Point*Matrix 与 morph 反着来）。
+    # 实测 angle=-38 写出来是右下斜，按 Matrix(-38) 算四角却跑到左上去 ——
+    # 镜像的墨迹框会让复核去错地方读字（判「原位空白」），重写时也擦不干净。
     try:
-        m = pymupdf.Matrix(angle)
+        m = pymupdf.Matrix(-angle)
     except Exception:
         return None
     pts = []
     for dx, dy in ((0, -asc), (w, -asc), (w, -desc), (0, -desc)):
         q = pymupdf.Point(dx, dy) * m
         pts.append(pymupdf.Point(origin.x + q.x, origin.y + q.y))
+    return pts
+
+
+def _ink_rect(font, texts, size, origin, angle=0.0):
+    """
+    这一笔字实际会占到的矩形。
+
+    为什么要单独算：擦除和回读都只认原框（TextGroup.rect），但写入是允许
+    适度溢出的 —— 单行最多可以写到框宽的 1.4 倍（FIT_MAX_RATIO），
+    折行时第二行贴着原基线往上叠。按原框擦，上一版溢出的那一截就擦不掉，
+    打回重写时新旧两版叠在一起，页面上留下半截旧词（实测残留过一个 H）；
+    按原框回读，溢出的部分也读不到，写好的会被误判成空白块。
+
+    返回 Rect；算不出来返回 None（调用方按原框处理即可）。
+    """
+    pts = _ink_corners(font, texts, size, origin, angle)
+    if not pts:
+        return None
     xs = [p.x for p in pts]
     ys = [p.y for p in pts]
     return pymupdf.Rect(min(xs), min(ys), max(xs), max(ys))
@@ -642,6 +669,97 @@ SHRINK_HARD = typography.SHRINK_HARD
 MIN_READABLE = typography.MIN_READABLE
 
 
+def _run_length(rect, angle, size):
+    """
+    这条标注沿文字方向能排多长。
+
+    原文一直按「框宽 / 框高」算，对横排和 90° 竖排没问题，但斜排全错：
+    38° 斜排文字的外包矩形宽 = 长×cos38 + 字高×sin38，只有真正长度的
+    八成，按它算等于把可用长度砍掉两成 —— BR-01 那条 `108" pivot to
+    pivot` 因此从 7.4pt 被压到 5.8pt，比源文件小了一圈。
+    折行时更明显：外包矩形的左上角是块空白三角，那段根本不能写字。
+
+    解法是把外包矩形的宽高换成沿基线方向的长度：
+        宽 ≈ L·cos + h·sin  ；高 ≈ L·sin + h·cos
+    两式各解出 L，取小的那个（两个约束都得满足）。
+    0° 时 sin=0，只剩宽；90° 时 cos=0，只剩高 —— 与原来的取值一致，
+    所以只有斜排会变。
+    """
+    t = math.radians(abs(angle) % 180)
+    c, s = abs(math.cos(t)), abs(math.sin(t))
+    w = (rect.width - size * s) / c if c > 1e-3 else rect.height
+    h = (rect.height - size * c) / s if s > 1e-3 else rect.width
+    return max(min(w, h), 0.0)
+
+
+def _poly_hits_rect(pts, rect, tol=0.4):
+    """
+    凸四边形和矩形是否**真的**相交（分离轴判定）。
+
+    tol 是允许的重叠深度：字框本来就比字形大一圈（含升降部），
+    挨着但不碰的情况很多，重叠不到 tol 一律不算压字。
+    """
+    r = pymupdf.Rect(rect.x0 + tol, rect.y0 + tol,
+                     rect.x1 - tol, rect.y1 - tol)
+    if r.is_empty:
+        return False
+    a = [(p.x, p.y) for p in pts]
+    b = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)]
+    for poly in (a, b):
+        for i in range(len(poly)):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % len(poly)]
+            ax, ay = y1 - y2, x2 - x1          # 边的法线
+            pa = [ax * px + ay * py for px, py in a]
+            pb = [ax * px + ay * py for px, py in b]
+            if max(pa) <= min(pb) or max(pb) <= min(pa):
+                return False                   # 找到分离轴，不相交
+    return True
+
+
+def _same_rect(a, b, tol=0.8):
+    """两块框是不是「同一处文字」（自己那条原文）。"""
+    return (abs(a.x0 - b.x0) <= tol and abs(a.y0 - b.y0) <= tol
+            and abs(a.x1 - b.x1) <= tol and abs(a.y1 - b.y1) <= tol)
+
+
+def _rotated_shift(g, text, size, font, obstacles, skip=(), max_em=2.2):
+    """
+    斜排文字起点压到邻字时，沿自己的方向把起点后移，直到让开。
+
+    为什么只能沿方向挪：斜排标注是贴着尺寸线写的，往侧面挪会骑到管壁
+    或虚线上；沿方向挪只是「晚一点起笔」，观感最轻。
+    为什么必须挪：中文是全角字，比英文窄字宽一倍 —— 源文件里一个细
+    `1` 从 `sits` 缝里穿过去不显眼，换成「转」就直接糊在别人的字上了。
+
+    返回 (dx, dy)；让不开（或本来就没压上）返回 None，调用方按原位写。
+    """
+    if not obstacles or abs(g.angle) < 1.0:
+        return None
+    base = _ink_corners(font, [text], size, g.origin, g.angle)
+    if not base:
+        return None
+    keep = [r for r in obstacles
+            if not _same_rect(r, g.rect)
+            and not any(_same_rect(r, s) for s in skip)]
+    if not any(_poly_hits_rect(base, r) for r in keep):
+        return None                            # 没压上，别动
+    try:
+        # 与 _ink_corners 同一套方向约定：取 -angle 才是文字真正前进的方向
+        d = pymupdf.Point(1, 0) * pymupdf.Matrix(-g.angle)
+    except Exception:
+        return None
+    step = max(size * 0.25, 0.3)
+    k = step
+    while k <= max_em * size + 1e-6:
+        o = pymupdf.Point(g.origin.x + d.x * k, g.origin.y + d.y * k)
+        pts = _ink_corners(font, [text], size, o, g.angle)
+        if pts and not any(_poly_hits_rect(pts, r) for r in keep):
+            return (d.x * k, d.y * k)
+        k += step
+    return None
+
+
 def text_obstacles(page, extra=()):
     """
     页面上「已有文字」的位置，用来判断某条标注上方还有多少净空。
@@ -742,7 +860,7 @@ def _free_run_right(rect, obstacles, limit):
     return max(room, 0.0)
 
 
-def plan_group(g, text, obstacles=(), policy=None):
+def plan_group(g, text, obstacles=(), policy=None, skip=()):
     """
     给一条标注排版：单行 / 折两行 / 写不下。
 
@@ -762,12 +880,10 @@ def plan_group(g, text, obstacles=(), policy=None):
     """
     policy = policy or layout_policy.DEFAULT_POLICY
     font = font_for(text)
-    # 可排版长度：竖排（90°/270°）的文字沿纵向伸展，其余按横向宽度算。
-    # 这里不能用 abs(angle) >= 0.5 一刀切 —— 180° 是「倒着写的横排」，
-    # 排版长度仍然是宽度，按高度算会把它当成极窄的框误判写不下。
-    ang = abs(g.angle) % 180
-    quarter = 45 <= ang <= 135
-    box = g.rect.height if quarter else g.rect.width
+    # 可排版长度：沿文字方向算。横排就是框宽，90° 竖排是框高，
+    # 斜排按外包矩形反解（见 _run_length）—— 早先按 abs(angle) 一刀切成
+    # 「宽」或「高」，斜排两头不靠，只能拿到真实长度的八成。
+    box = _run_length(g.rect, g.angle, g.size)
 
     # 写入前的排版规范化：压掉多余空格、补上标点后的空格、
     # 中文换全角标点。这一步只改写法不改字义。
@@ -831,6 +947,11 @@ def plan_group(g, text, obstacles=(), policy=None):
         if size < g.size * policy.soft_shrink:
             out["small"] = True
         out["size"] = size
+        # 斜排：起点正落在邻字身上时，沿尺寸线后移一点起笔（见 _rotated_shift）。
+        # 只对单行斜排做 —— 折行往上叠的字本来就要靠 _wrap_hits_neighbor 管。
+        sh = _rotated_shift(g, text, size, font, obstacles, skip)
+        if sh:
+            out["shift"] = sh
         return out
 
     # 单行写不下、折行也救不回来 —— 最后试一次「往右边空白处写」。
@@ -1031,6 +1152,10 @@ def write_groups(page, entries, obstacles=None, plans=None, skipped=None,
         g, new_text, font, size = it["g"], it["text"], it["font"], it["size"]
         color = _int_to_rgb(g.color)
         lines = it["lines"]
+        # 落笔点：斜排压字时 plan_group 会给一个沿尺寸线的后移量，横排永远是 0
+        sx, sy = it.get("shift") or (0.0, 0.0)
+        org = (pymupdf.Point(g.origin.x + sx, g.origin.y + sy)
+               if (sx or sy) else g.origin)
 
         if lines and len(lines) > 1:
             # 折行写回：最后一行落在原 baseline 上，其余逐行往上叠。
@@ -1045,18 +1170,21 @@ def write_groups(page, entries, obstacles=None, plans=None, skipped=None,
                 tw.write_text(page, color=color)
         else:
             tw = pymupdf.TextWriter(page.rect)
-            tw.append(g.origin, new_text, font=font, fontsize=size)
+            tw.append(org, new_text, font=font, fontsize=size)
             if abs(g.angle) < 0.5:
                 tw.write_text(page, color=color)
             else:
-                # 任意角度：绕原 baseline 起点旋转，保证与原标注同角度
+                # 任意角度：绕 baseline 起点旋转，保证与原标注同角度
                 tw.write_text(page, color=color,
-                              morph=(g.origin, pymupdf.Matrix(g.angle)))
+                              morph=(org, pymupdf.Matrix(g.angle)))
 
         report.append((g.text, new_text, round(size, 1) != round(g.size, 1)))
         # 记下实际占到的范围，交给调用方登记（打回重写时要按它擦、
         # 复核要按它回读）。算不准就留空，调用方退回按原框处理。
-        it["ink"] = _ink_rect(font, lines or [new_text], size, g.origin, g.angle)
+        # 斜排可能挪过起点，必须以**实际落笔点**算，否则复核会去原位读，
+        # 读到空白判「没写上」，再打回一轮。
+        it["ink"] = _ink_rect(font, lines or [new_text], size, org, g.angle)
+        it["origin"] = (org.x, org.y)
     return report
 
 
@@ -1525,7 +1653,10 @@ def _rewrite_record(doc, rec, new_text, policy=None):
         # 单条标注：**先算能不能写进去，再决定动不动手**。
         # 顺序反了就是一块白斑 —— 擦完才发现新译文还是塞不下，
         # 而原文字已经没了，页面上什么都不剩。
-        plan = plan_group(obj, new_text, text_obstacles(page, [obj.rect]), policy)
+        # skip 里放的是「马上会被擦掉的东西」：自己那条原文和上一版写的译文。
+        # 不排除它们，斜排压字的判定会把上一版当邻居，越挪越远。
+        plan = plan_group(obj, new_text, text_obstacles(page, [obj.rect]),
+                          policy, skip=[obj.rect] + list(stale))
         if not plan["fits"]:
             return False
         _erase_rects(page, stale)

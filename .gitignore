@@ -124,3 +124,6 @@ _text_out/
 _ocr_out/
 _ocr_out_dyn/
 _newpdf/
+
+# 版式复现探针的译文缓存（_probe_layout.py 按原文缓存，重跑不再调接口）
+_probe_cache_*.json
