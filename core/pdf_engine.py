@@ -13,6 +13,7 @@ PDF 图纸翻译核心引擎
 import math
 import os
 import re
+import unicodedata
 
 import pymupdf
 
@@ -199,7 +200,7 @@ class TextGroup:
     """
 
     __slots__ = ("text", "rect", "origin", "size", "color", "angle",
-                 "dir", "spans", "lang", "index", "block")
+                 "dir", "spans", "lang", "index", "block", "extra")
 
     def __init__(self):
         self.text = ""
@@ -213,6 +214,9 @@ class TextGroup:
         self.lang = "none"
         self.index = -1
         self.block = -1        # 所属 PDF 文字块编号，用于段落重组
+        # 与这一条重合、已被合并掉的另一份文字的位置（见 _dedupe_groups）。
+        # 擦除时要连它一起擦，否则留下来的那一份原样印在页面上。
+        self.extra = []
 
     def __repr__(self):
         return f"<Group {self.text!r} size={self.size:.1f} angle={self.angle:.0f}>"
@@ -231,6 +235,70 @@ def _span_projection(span, line_dir):
     b = pymupdf.Rect(span["bbox"])
     extent = abs(b.width * dx) + abs(b.height * dy)
     return start, extent
+
+
+def _dup_key(text):
+    """判「同一条文字」用的归一化：只留字母、数字和汉字。
+
+    同一行被画两遍时，两份的写法常差一个全角括号、一个不换行空格、
+    或者破折号被写成「一」（`询价 — DES...` 与 `询价一DES...`）。
+    这些差异一个都不能当区别，否则重影照样合不掉 —— 只留「实字」来比。
+    """
+    s = unicodedata.normalize("NFKC", text or "")
+    return re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", s)
+
+
+def _dedupe_groups(groups):
+    """
+    合并「同一处文字被画了两遍」的重复块，返回合并后的列表。
+
+    为什么需要（2026-11-29 客户截图）：有些 PDF 在几乎相同的位置把同一行
+    文字画了两次 —— 二次转换、套模板、或者我们自己上一版处理过的文件都会
+    这样。人眼只看到一行，程序读到两行：两条各自送去翻译（模型两次输出还
+    不一样），两条各自写回原处，图上就成了两行字压在一起。
+    客户说的「格式突然错乱」就是这种重影。
+
+    判据两条同时成立才合并：归一化后文字相同、矩形重叠超过小的一半的 55%。
+    只看重合、不看文字相同的话，会把「标题」和「页眉」这种真·两处合并掉
+    （它们文字一样但位置不重合，所以安全）。
+
+    合并方向：留面积大的那一份（字号大的那条更像正文），
+    把另一份的矩形记进 keep.extra，擦除时一起擦掉 —— 只留一份不擦，
+    页面上会剩一条原文没被替换。
+    """
+    keep = []
+    for g in groups:
+        key = _dup_key(g.text)
+        merged = False
+        for k in keep:
+            a, b = k["g"].rect, g.rect
+            inter = (a & b).get_area()
+            if inter <= 0:
+                continue
+            small = min(a.get_area(), b.get_area())
+            ratio = inter / small if small > 0 else 0.0
+            # 判定一：文字相同、重合过半 → 同一行画了两遍
+            same_text = bool(key) and k["key"] == key and ratio > 0.55
+            # 判定二：文字不同、但重合到 70% 以上、字号也接近 → 也是同一处
+            # 画了两遍，只是两次译法不同（`询价 — DES…` 与 `询价一DES…`）。
+            # 光靠文字判据合不掉这种 —— 它们本来就不是同一个串。
+            # 阈值定得高，是为了不误伤真的叠在一起的东西（印章压字、
+            # 尺寸标注压引线），那种情形字号通常差得远。
+            size_ok = (0.8 <= (g.size / k["g"].size if k["g"].size else 0) <= 1.25)
+            ghost = ratio > 0.70 and size_ok and abs(g.angle - k["g"].angle) < 1
+            if not (same_text or ghost):
+                continue
+            # 面积大的留下，另一份的位置挂到它身上
+            if g.rect.get_area() > k["g"].rect.get_area():
+                k["g"], g = g, k["g"]
+                k["g"].extra.extend(g.extra)
+                k["key"] = key
+            k["g"].extra.append(pymupdf.Rect(g.rect))
+            merged = True
+            break
+        if not merged:
+            keep.append({"key": key, "g": g})
+    return [k["g"] for k in keep]
 
 
 def extract_groups(page, page_no: int = 0):
@@ -284,6 +352,9 @@ def extract_groups(page, page_no: int = 0):
             if pending:
                 groups.append(_make_group(pending, line_dir, page_no, block_no))
 
+    # 先合并「同处被画两遍」的重复块，再编号 —— 编号是后面登记/回读用的键，
+    # 合并完再编才不会留空号
+    groups = _dedupe_groups(groups)
     for i, g in enumerate(groups):
         g.index = i
         g.lang = detect_lang(g.text)
@@ -368,12 +439,14 @@ def erase_text(page, groups):
     """
     for g in groups:
         # 略微外扩，避免字符边缘残留（0.3pt 足够，不会误伤邻近线条）
-        r = pymupdf.Rect(g.rect)
-        r.x0 -= 0.3
-        r.y0 -= 0.3
-        r.x1 += 0.3
-        r.y1 += 0.3
-        page.add_redact_annot(r, fill=None)
+        rects = [g.rect] + list(getattr(g, "extra", ()) or ())
+        for base in rects:
+            r = pymupdf.Rect(base)
+            r.x0 -= 0.3
+            r.y0 -= 0.3
+            r.x1 += 0.3
+            r.y1 += 0.3
+            page.add_redact_annot(r, fill=None)
 
     page.apply_redactions(
         images=pymupdf.PDF_REDACT_IMAGE_NONE,
@@ -568,7 +641,14 @@ def text_obstacles(page, extra=()):
 
 
 def _room_above(rect, obstacles, limit):
-    """这条标注正上方到最近文字之间的净空高度，最多按 limit 算"""
+    """这条标注正上方到最近文字之间的净空高度，最多按 limit 算。
+
+    注意这里的 0.5pt 容差是有用的：这批源文件的注释区行距比字高还紧，
+    上一行的字框下边缘本来就探进下一行顶边零点几磅（字框高 4.6pt、行距 4.0pt），
+    把这种正常紧排当成「头顶没地方」会把整片注释的折行全禁掉 ——
+    实测一份 10 页文件因此多出 9 行中文没翻。真正的判断交给
+    _wrap_hits_neighbor：折出来的第一行到底压没压到别人的字，按实算的墨迹框看。
+    """
     room = limit
     for r in obstacles:
         if r.y1 > rect.y0 + 0.5:               # 只算在头顶上的
@@ -576,6 +656,62 @@ def _room_above(rect, obstacles, limit):
         if r.x1 < rect.x0 - 1 or r.x0 > rect.x1 + 1:   # 横向不重叠的不挡路
             continue
         room = min(room, rect.y0 - r.y1)
+    return max(room, 0.0)
+
+
+def _wrap_hits_neighbor(g, lines, size, obstacles, font):
+    """折行写回时，抬上去的第一行会不会压在上一行字上。
+
+    折行是往上叠的（最后一行对齐原 baseline，其余往上排），所以只可能压到
+    「上一行」。判断依据是**第一行字身的上沿**，不是行框的上沿：
+    这批源文件注释区的行距比字框还小，上下两行的框本来就互相探进去一截，
+    按框算会把明明错开的也算成压字 —— BR-01 第 5 页三行注释就是这么被误判，
+    整页多留了中文。按字身算才分得开：上一行的框底刚碰到第一行字顶，不算压；
+    真的探进字身里，才算。
+
+    只要碰上了就返回 True —— 调用方据此放弃折行，改走「往右侧空白写」或
+    保留原文，两条路都不会印出两行互相压着的字。
+    """
+    if not lines or len(lines) < 2:
+        return False
+    gap = size * WRAP_LINE_LEAD
+    base1 = g.origin.y - (len(lines) - 1) * gap       # 折出来第一行的基线
+    top = base1 - typography.INK_TOP * size           # 第一行字身的上沿
+    tol = size * 0.10                                 # 正常紧排那点探入不算压字
+    try:
+        widest = max(font.text_length(seg, fontsize=size) for seg in lines)
+    except Exception:
+        widest = g.rect.width
+    left = g.origin.x
+    right = g.origin.x + max(widest, 1.0)
+    for o in obstacles:
+        if abs(o.x0 - g.rect.x0) < 0.01 and abs(o.y0 - g.rect.y0) < 0.01:
+            continue                                  # 自己那一条
+        if o.y0 >= base1 - 0.5:                       # 起点在本行基线下方的，不是「上一行」
+            continue
+        if o.x1 < left - 0.5 or o.x0 > right + 0.5:   # 横向错开的
+            continue
+        if o.y1 > top + tol:                          # 框底探进第一行字身了
+            return True
+    return False
+
+
+def _free_run_right(rect, obstacles, limit):
+    """这条标注右侧到最近文字之间的净空宽度，最多按 limit 算。
+
+    表格里的中文标签（「要求」「厚度」「材质」）只有两三个字，框宽就是
+    那两三个字，二十来磅。译成英文变成 Requirement / Thickness，
+    按框宽算永远写不下 —— 结果整列留着中文，客户看到的就是「中英混掺」。
+    而这几格的右边通常是大片空白（格子比字宽得多），按「框宽 + 右侧净空」
+    重新排一次就写得下了。
+    """
+    room = limit
+    for r in obstacles:
+        if r.y1 <= rect.y0 + 1 or r.y0 >= rect.y1 - 1:   # 垂直不重叠的不挡路
+            continue
+        if r.x0 < rect.x1 - 1:                  # 只算右边的
+            continue
+        room = min(room, r.x0 - rect.x1)
     return max(room, 0.0)
 
 
@@ -646,7 +782,11 @@ def plan_group(g, text, obstacles=()):
         # 擦除只擦到框边，上一版超出那一截擦不掉，页面残留半截旧词。
         plan = wrap_fit(font, text, g.size, box, room)
         if (plan and len(plan[1]) >= 2 and plan[0] > size
-                and plan[0] >= floor_size - 1e-6):
+                and plan[0] >= floor_size - 1e-6
+                # 折上去那几行不能压在上一行字上：注释区行距紧的时候，
+                # 「上方净空」是按行框估的，估得出来但字真摆上去就叠在别人身上了。
+                # 碰上了就不折，交给下面的「往右侧空白写」，宁可不折也不叠印。
+                and not _wrap_hits_neighbor(g, plan[1], plan[0], obstacles, font)):
             out["size"], out["lines"] = plan
             return out
 
@@ -657,6 +797,21 @@ def plan_group(g, text, obstacles=()):
             out["small"] = True
         out["size"] = size
         return out
+
+    # 单行写不下、折行也救不回来 —— 最后试一次「往右边空白处写」。
+    # 只对横排做（竖排的伸展方向是纵向，借横向空白没意义），
+    # 而且只在右侧净空够宽时做：净空不到框宽一半，借了也还是写不下。
+    if abs(g.angle) < 0.5:
+        room = _free_run_right(g.rect, obstacles, limit=g.size * 8)
+        wide = box + room
+        if room > max(box * 0.5, g.size):
+            size2 = fit_font_size(font, text, g.size, wide, min_scale=SHRINK_HARD)
+            need2 = font.text_length(text, fontsize=size2)
+            if (need2 <= wide * FIT_MAX_RATIO
+                    and size2 >= floor_size - 1e-6 and size2 > size + 1e-3):
+                out["size"] = size2
+                out["bleed"] = room      # 借了右侧多少空间，回调给排版记录
+                return out
 
     out["fits"] = False
     out["why"] = "框太窄，译文放不下"
@@ -2025,7 +2180,14 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
         #
         # 整页 OCR 模式不用查：那种模式本来就把整页当位图识别，
         # 轮廓字会被当成普通图内文字一并处理掉。
-        if detect_outlined and not ocr_full_pages:
+        #
+        # **只在产出中文时做**。这条路径写出来的一律是中文（术语表只有
+        # 英→中，见 image_text.lookup_outline_term），方向是英文产出时
+        # 它会往英文页面上刷中文：客户实测「中文译成英文」的成品里，
+        # 页眉那行 RFQ 被改写成「RFQ-DES围栏底座重量18.14kg（修订C）」，
+        # 就压在英文译文上面。目标语不是中文时，图上原有的英文本来就是
+        # 对的，没有可改的东西。
+        if detect_outlined and not ocr_full_pages and doc_lang == "zh":
             done = 0
             left = []
             try:

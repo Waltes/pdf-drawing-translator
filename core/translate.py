@@ -749,6 +749,32 @@ def units_changed(src, out, mode=UNIT_METRIC):
 # 数量都对不上（说明模型漏算或改写了句子结构），只报警不动手 ——
 # 那时候改哪个数都是猜，改错比不改更糟。
 
+def _fix_broken_masks(out, pairs):
+    """
+    把模型写坏的占位符换回指定译名。
+
+    遮罩用 `[[T0]]`，但模型会写成 `[T0]`、`[[T0]`、`［T0］` 甚至 `[ T0 ]`。
+    `_unmask_locked` 只认规整的双中括号，其余的匹配不到，
+    占位符就原样写到图纸上（客户截图里 ITEM 那一格印成 `[T0]`）。
+    这里按序号兜一遍：宁可替它填一个词，也不能把内部标记印给客户看。
+    """
+    if not pairs or not out:
+        return out
+    want_of = {ph[2:-2].upper(): want.upper() for ph, want in pairs}
+    pat = re.compile(r"[\[［]{1,2}\s*(T\d+)\s*[\]］]{1,2}", re.I)
+    if not pat.search(out):
+        return out
+
+    def _sub(m):
+        key = m.group(1).upper()
+        if key in want_of:
+            return want_of[key]
+        # 编号对不上（模型自己编了个 T9）：整段删掉，不留在图上
+        return ""
+
+    return re.sub(r"\s{2,}", " ", pat.sub(_sub, out)).strip()
+
+
 def _kind_cn(kind):
     """mm / kg 说成人话，写进校验清单时要给用户看。
 
@@ -2570,6 +2596,11 @@ class Translator:
                 self.lost_terms = getattr(self, "lost_terms", 0) + 1
         # 遮罩时补的空格在这里收掉；两个术语之间保留一个
         out = re.sub(r"\s{2,}", " ", out).strip()
+        # 残缺占位符兜底：模型有时把 [[T0]] 写成 [T0]、[[T0]、［T0］，
+        # 上面的正则匹配不到，占位符就原样印到图上（客户截图里 ITEM 那一格
+        # 显示成 [T0]）。这里按序号把所有残缺形式换回指定译名 ——
+        # 宁可写错一个词，也不能把内部标记印给客户看。
+        out = _fix_broken_masks(out, pairs)
         return out
 
     def translate_many(self, items, max_workers=12, progress=None):

@@ -207,13 +207,24 @@ def _cut_line(text, start, width, font, size):
                 best = i
         if best >= 0:
             take = best + 1
+        elif (seg[-1:].isalpha() and text[start + take].isalpha()):
+            # 英文不能切在词中间。上面那一步只认标点，英文句子没有那么多
+            # 标点可退，于是切点常落在词里 —— 客户截图里的「distance bet」
+            # /「ween arms」、「the c」/「enterline」都是这么来的，
+            # 看着像排版坏了。往前退到最近的空格，按词断行。
+            # 退得太多（超过半行）就不退了，宁可缩字号。
+            j = seg.rfind(" ")
+            if j >= max(1, take // 2):
+                take = j + 1
     return text[start:start + take], start + take
 
 
-def split_to_lines(text, widths, font, size):
+def split_to_lines(text, widths, font, size, last_full=True):
     """
     把整段译文按每行的可用宽度重新断行。
     widths: 每行可用的横向宽度（等于原来那一行英文实际占的宽度）
+    last_full=True 时最后一行吃掉剩余全部（老做法，可能会溢出）;
+    False 时最后一行也只按自己的宽度切，装不下就留空由调用方缩字号。
     返回行列表，长度与 widths 相同。
     """
     n = len(widths)
@@ -225,8 +236,11 @@ def split_to_lines(text, widths, font, size):
         if pos >= len(text):
             out.append("")
             continue
-        # 最后一行装剩下的全部
-        w = widths[i] if i < n - 1 else max(widths[i], 1e6)
+        # 最后一行装剩下的全部（last_full）或按自己的宽度切
+        if i < n - 1 or not last_full:
+            w = widths[i]
+        else:
+            w = max(widths[i], 1e6)
         seg, pos = _cut_line(text, pos, w, font, size)
         out.append(seg.strip())
     return out
@@ -254,7 +268,12 @@ def fit_paragraph(text, lines, font, base_size, min_scale=0.78):
 
     size = base_size
     for _ in range(6):
-        parts = split_to_lines(text, widths, font, size)
+        # 最后一行也按它自己的宽度切：老做法是「最后一行吃掉剩余全部」，
+        # 于是整段落统统压在最后一行上，横着冲出页面（实测一句英文能冲出
+        # 半个页宽，右边几个词直接在版心外，打印出来是断的）。
+        # 现在装不下就整段等比缩小，缩到下限还不成才退回老做法 ——
+        # 宁可溢出也不能丢字。
+        parts = split_to_lines(text, widths, font, size, last_full=False)
         if re.sub(r"\s", "", "".join(parts)) == target:
             return parts, size
         if size <= base_size * min_scale:
