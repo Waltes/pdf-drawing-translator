@@ -348,7 +348,10 @@ def _unit_plan(unit):
     抄出来的副本迟早和原件对不上，所以合成一个函数。
     """
     u = unit.lower()
-    if u in ('"', "″", "”", "“", "`", "''", "’’", "′′", "inch", "inches"):
+    # "in" 单独一支：序列末尾那个 in 是单位（48 × 40 in），
+    # 而单值正则从来不会产出裸 in（"1 in the box" 里的 in 是介词），
+    # 所以这张表里没有它。序列换算要认，就补在这里，别处不受影响。
+    if u in ('"', "″", "”", "“", "`", "''", "’’", "′′", "inch", "inches", "in"):
         return _M_IN, _fmt_metric, "mm"
     if u in ("ft", "foot", "feet", "'", "’", "′"):
         return _M_FT, _fmt_metric, "mm"
@@ -357,6 +360,301 @@ def _unit_plan(unit):
     if u == "oz":
         return _M_OZ, _fmt_kg, "kg"
     return None
+
+
+# ===========================================================================
+# 多值度量：尺寸序列 / 双标注括号
+# ===========================================================================
+# 图纸上的尺寸极少单写，两种写法占绝大多数，而单值正则两种都会处理错：
+#
+#   20.0 × 16.0 × 1.69 in            一串数共用一个单位后缀（长×宽×高）
+#   508 × 406 × 42.9 mm (20.0 × 16.0 × 1.69 in)   双标注：公制主值 + 英制括注
+#   48 × 40 in (1219 × 1016 mm)      双标注：英制主值 + 公制括注
+#   713 N (160 lb)                   力值双标注
+#
+# 单值正则只认「紧贴单位的那一个数」，于是这三种会变成：
+#   (20.0 × 16.0 × 42.93mm)  前两个数还是英寸值，in 的标签却没了 —— 四不像
+#   48 × 1016.00mm           同上
+#   713 N（72.57kg）         把「160 磅力」写成「72.57 千克」，量纲都错了
+# 这三样读起来都像个数，实际是错数，比不换算危险得多。
+#
+# 处理分两层，顺序不能反：
+#   1) 双标注去重：括号内外是同一个量的两种单位写法 → 只留目标单位那一侧
+#   2) 序列换算：剩下的一串数共用后缀 → 每个数都换算，后缀只写一次
+# 第 1 层必须在第 2 层之前：否则括号里的英制会先被单值/序列规则换掉，
+# 换完再去重就没得比了（两边都成了公制，认不出是一对）。
+
+# 磅质量数值 → 磅力数值的系数（1 lbf = 1 lbm × g，g = 9.80665 m/s²）。
+# 只在双标注配对时用到：表里 lb 一律按质量存，遇到牛顿再升格成力。
+_LB_TO_LBF = 4.4482216152605 / 0.45359237
+
+# 单位词表：正则 → (量纲, 换算到该量纲基准单位的系数, 单位制 m/i)
+#
+# "mass?" 是磅的歧义：单独出现按质量算（40 lb = 18.14kg），
+# 和牛顿同框时按磅力算（160 lb = 713 N）。歧义由括号另一侧解决，
+# 单值换算那边没有这个上下文，所以那边仍然一律按质量。
+# 顺序有讲究：lbf 在 lb 前、inches 在 inch 前、inch 在 in 前、kN 在 N 前。
+_PAIR_UNITS = [
+    (r"[lL][bB][fF](?![A-Za-z])", "force", 4.4482216152605, "i"),
+    (r"[lL][bB][sS]?(?![A-Za-z])|磅", "mass?", 0.45359237, "i"),
+    (r"[oO][zZ](?![A-Za-z])|盎司", "mass", 0.028349523125, "i"),
+    (r"[iI][nN][cC][hH][eE][sS]|[iI][nN][cC][hH]|英寸", "len", 25.4, "i"),
+    (r"[iI][nN](?![A-Za-z])", "len", 25.4, "i"),
+    (r"[fF][eE][eE][tT]|[fF][oO][oO][tT]|英尺", "len", 304.8, "i"),
+    (r"[kK][Nn](?![A-Za-z])", "force", 1000.0, "m"),
+    (r"[Nn](?![A-Za-z])|牛顿", "force", 1.0, "m"),
+    (r"[mM][mM]|毫米", "len", 1.0, "m"),
+    (r"[cC][mM]|厘米", "len", 10.0, "m"),
+    (r"[kK][gG]|千克|公斤", "mass", 1.0, "m"),
+    (_IN_MARK, "len", 25.4, "i"),
+    (_FT_MARK, "len", 304.8, "i"),
+]
+
+# 单独一个 in（5/8 in）必须认：双标注里极常见，而句子里的介词 in
+# 由「整段必须吃完」这条兜住 —— "2 in the box" 解析到 the 就断了，直接放弃。
+_PAIR_UNIT_AT = re.compile(r"\s*(?:" + "|".join("(?:%s)" % p for p, _d, _f, _s
+                                               in _PAIR_UNITS) + r")")
+_PAIR_NUM_RE = re.compile(_IMP_NUM)
+# 序列分隔：× / x / X / ✕ / * / by / ± / +-
+# 不认半角 "-"：它在 1-1/2" 里是带整数分数的连接，不是「到」
+_PAIR_SEP_RE = re.compile(r"\s*(?:[×xX✕*]|by|±|\+/-)\s*")
+# 括号：中英文全半角都认，内层内容限 60 字（再长就不是标注了）
+_PAREN_RE = re.compile(r"[（(]([^（()）]{1,60})[)）]")
+
+
+def _pair_unit(tok):
+    """单位词 → (量纲, 系数, 单位制)。认不出返回 None"""
+    t = (tok or "").strip()
+    if not t:
+        return None
+    for pat, dim, factor, sysm in _PAIR_UNITS:
+        if re.fullmatch(pat, t):
+            return dim, factor, sysm
+    return None
+
+
+def _parse_measure(s):
+    """
+    把一段「多值度量」解析成 (量纲, 单位制, [基准单位下的值])，认不全就返回 None。
+
+    必须整段吃完才认。这条是安全底线：括号里写的是「(from ground)」「(Rev C)」
+    或者「(or 16 mm)」（只有半句）时，宁可一个字都不动，也不能把半截匹配
+    当成尺寸去改 —— 改错尺寸是能把整批料做废的错。
+
+    单位只写在末尾时（20.0 × 16.0 × 1.69 in）套用到前面所有数，这是图纸惯例；
+    每个数各带单位时（18.14 kg ± 0.45 kg）各用各的。
+    """
+    if not s:
+        return None
+    t = s.strip()
+    t = re.sub(r"^(?:±|\+/-)\s*", "", t)      # 括号里常写成 (± 1.0 lb)
+    t = t.rstrip(".,;:")                       # 句尾标点、"in." 的点
+    if not t or len(t) > 80:
+        return None
+
+    vals, units, i = [], [], 0
+    while i < len(t):
+        m = _PAIR_NUM_RE.match(t, i)
+        if not m:
+            return None
+        try:
+            vals.append(_imp_value(m.group(0)))
+        except Exception:
+            return None
+        i = m.end()
+        mu = _PAIR_UNIT_AT.match(t, i)
+        if mu:
+            units.append(mu.group(0).strip())
+            i = mu.end()
+        else:
+            units.append(None)
+        if i >= len(t):
+            break
+        ms = _PAIR_SEP_RE.match(t, i)
+        if not ms or ms.end() == i:
+            return None
+        i = ms.end()
+
+    known = [u for u in units if u]
+    if not known:
+        return None
+    infos = [_pair_unit(u) for u in known]
+    if any(x is None for x in infos):
+        return None
+    dims = {x[0] for x in infos}
+    syss = {x[2] for x in infos}
+    if len(dims) > 1 or len(syss) > 1:
+        return None           # 一段里混了不同量纲/不同单位制（1 in × 2 mm），不动
+
+    # 末尾那一个单位的写法：把它套到没写单位的数上
+    fill = infos[-1]
+    si = []
+    for v, u in zip(vals, units):
+        info = _pair_unit(u) if u else fill
+        si.append(v * info[1])
+    return dims.pop(), syss.pop(), si
+
+
+def _parse_measure_tail(s):
+    """
+    在一段话的**结尾**找最长的度量表达式，返回 (度量, 起始下标, 是否带正负号)。
+
+    为什么取最长：18.14 kg ± 0.45 kg (40.0 ± 1.0 lb) 里，从 18.14 起算
+    才是完整的一对（两边都是两个值）；从 0.45 起算只剩一个值，
+    跟括号里的两个值对不上，白白错过一次正确的去重。
+
+    正负号要连着一起算进匹配范围：丢掉 0.45 kg 却留下前面那个 ±，
+    就会写出「± ± 1.0 lb」这种东西。
+    """
+    if not s:
+        return None
+    lo = max(0, len(s) - 80)
+    for i in range(lo, len(s)):
+        if s[i].isspace():
+            continue
+        if i > 0 and (s[i - 1].isalnum() or s[i - 1] in ".,"):
+            continue          # 不从半个数字或半个单词中间切
+        got = _parse_measure(s[i:])
+        if got:
+            j, signed = i, False
+            k = i - 1
+            while k >= 0 and s[k].isspace():
+                k -= 1
+            for sign in ("±", "+/-", "+-"):
+                if k >= 0 and s[max(0, k - len(sign) + 1):k + 1] == sign:
+                    j, signed = k - len(sign) + 1, True
+                    break
+            return got, j, signed
+    return None
+
+
+def _pair_ok(a, b):
+    """
+    两侧是不是「同一个量的两种单位写法」。是就返回量纲，否则 None。
+
+    判据三条，缺一不可：
+      1) 单位制不同（同制的 500 mm (0.5 m) 不是双标注，不该去重）
+      2) 个数相同（48 × 40 in 对 1219 × 1016 mm 是两个对两个）
+      3) 逐个数值换算后对得上，容差 2%
+    第 3 条是防误删的关键：括号里写的是另一组数（不是换算值）时，
+    数值对不上，一律不动。2% 而不是 0.5%，是因为原文自身就取了整
+    （2 in 标成 50 mm，差 1.6%；48 in 标成 1219 mm），它们本来就是一对。
+    """
+    dim_a, sys_a, va = a
+    dim_b, sys_b, vb = b
+    if sys_a == sys_b:
+        return None
+    # 磅的歧义：旁边是牛顿就按磅力算，旁边是千克就按质量算。
+    # 升级成磅力时数值也要跟着换（1 磅力 = 9.80665 磅质量的重量），
+    # 否则 160 和 713 永远对不上，配对直接失败。
+    if dim_a == "mass?" and dim_b in ("force", "mass"):
+        dim_a = dim_b
+        if dim_b == "force":
+            va = [v * _LB_TO_LBF for v in va]
+    if dim_b == "mass?" and dim_a in ("force", "mass"):
+        dim_b = dim_a
+        if dim_a == "force":
+            vb = [v * _LB_TO_LBF for v in vb]
+    if not dim_a or dim_a != dim_b:
+        return None
+    if len(va) != len(vb):
+        return None
+    for x, y in zip(va, vb):
+        if abs(x - y) > max(0.05, max(abs(x), abs(y)) * 0.02):
+            return None
+    return dim_a
+
+
+# 双标注去重的总开关。
+#
+# 为什么做成开关而不是写死：这一步动的是「内容取舍」，不是「算得对不对」。
+# 开着 = 只留目标单位那侧（508 × 406 × 42.9 mm），干净但少了原文的英制值。
+# 关掉 = 两侧各按自己单位保留并换算，结果里同一尺寸会印两遍
+#        （508 × 406 × 42.9 mm (508.00 × 406.40 × 42.93mm)）。
+# 有些客户要求译文保留原文的双单位标注，好对着英文原件核对 —— 那种情况关掉这个开关。
+# 序列换算（48 × 40 in 这种没有括号的）不受影响，那是纯算错。
+DEDUPE_DUAL_UNITS = True
+
+
+def dedupe_dual_units(text, mode=None):
+    """
+    双标注括号去重：括号内外是同一个量的两种单位，只留目标单位那一侧。
+
+    metric 模式：508 × 406 × 42.9 mm (20.0 × 16.0 × 1.69 in) → 508 × 406 × 42.9 mm
+                48 × 40 in (1219 × 1016 mm)                  → 1219 × 1016 mm
+    imperial 模式：反过来，留英制那一侧。
+
+    为什么不留两侧都换算：换算完就是 508 × 406 × 42.9 mm (508.00 × 406.40 ×
+    42.93mm)，把同一个尺寸印两遍，检验员会当成两个不同要求。双标注的意义
+    本来就是「两种单位各服务一批读者」，换到目标单位后另一半就是重复。
+
+    认不出来的（括号里是备注、型号、半句话）一律原样返回，绝不猜。
+    返回 (新文本, 去重了几处)。
+    """
+    if not text or ("(" not in text and "（" not in text):
+        return text, 0
+    if not DEDUPE_DUAL_UNITS:
+        return text, 0
+    if mode is None:
+        mode = UNIT_METRIC
+    if mode not in (UNIT_METRIC, UNIT_IMPERIAL):
+        return text, 0
+    want_sys = "m" if mode == UNIT_METRIC else "i"
+
+    res, pos, n = [], 0, 0
+    for m in _PAREN_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        b = _parse_measure(m.group(1))
+        if not b:
+            continue
+        left = text[pos:m.start()]
+        got = _parse_measure_tail(left)
+        if not got:
+            continue
+        a, start, signed = got
+        if not _pair_ok(a, b):
+            continue
+        keep_b = (b[1] == want_sys)
+        if keep_b and signed:
+            # 括号这一侧才是目标单位，但它前面挂着 ±：把前半段删掉就把
+            # 关系符号也删了（18.14 kg ± 0.45 kg 变成 18.14 kg 40.0 ± 1.0 lb）
+            continue
+        res.append(left[:start])
+        # 留 a 那一侧时把尾巴上的空格收掉：括号前那个空格本来是用来隔开括号的，
+        # 括号没了就成了 double space，紧接着标点时更难看（「… mm .」）
+        res.append(m.group(1).strip() if keep_b else left[start:].rstrip())
+        pos = m.end()
+        n += 1
+    if not n:
+        return text, 0
+    res.append(text[pos:])
+    return "".join(res), n
+
+
+# 序列换算：一串数共用一个单位后缀
+_SEQ_SEP = r"(?:\s*(?:[×xX✕*]|by)\s*)"
+# 序列里的 in 必须单独放行：_UNIT_WORDS 故意不含裸 in（"1 in the box" 里的 in 是介词），
+# 但尺寸序列末尾那个 in 是单位（48 × 40 in）。靠 _IN_PREP 挡掉后面跟介词的情形，
+# 原理同 IN_ABBR_RE：48 × 40 in the drawing 不动，48 × 40 in wide 照换。
+_SEQ_IMP_RE = re.compile(
+    _LEAD + r"(?P<nums>" + _IMP_NUM + r"(?:" + _SEQ_SEP + _IMP_NUM + r")+)"
+    r"\s*(?P<unit>" + _IN_MARK + r"|" + _UNIT_WORDS
+    + r"|in(?![A-Za-z])" + _IN_PREP + r")")
+
+
+def _seq_repl(nums, num_re, conv):
+    """逐个数换算，分隔符和空格原样保留（改格式会让标注对不齐格子）"""
+    out, pos = [], 0
+    for m in num_re.finditer(nums):
+        out.append(nums[pos:m.start()])
+        got = conv(m.group(0))
+        if got is None:
+            return None
+        out.append(got)
+        pos = m.end()
+    out.append(nums[pos:])
+    return "".join(out)
 
 
 # 已经带 mm / kg 后缀的数值，用来统一小数位
@@ -415,18 +713,24 @@ def convert_to_metric(text):
     螺纹规格 1/4"-20、NPT 1/2" 是标准件代号，换算过去国内买不到对应件，
     所以看到英寸符号后面紧跟 "-数字" 就直接放行。
 
-    顺序有讲究，五步都不能换位置：
-      0. 中文单位词（9英尺）最先，这类写法不进符号正则。
-      1. 数值范围（0.8–1.0 lb）整体处理，否则只有后一个值会被换算。
-      2. 英尺英寸合写其次，否则 2'-0" 里的 0" 会先被换掉，留下 2'-0mm。
-      3. 英寸先于英尺，否则 4'' 会被当成 4 英尺（差 12 倍）。
-      4. 英寸缩写（4in / 4 in. / 4 IN）单独一条，不能用忽略大小写的 in。
-      5. 单独英尺最后，此时带英寸符号的已经被吃干净了。
+    顺序有讲究，七步都不能换位置：
+      0. 双标注去重最先：括号内外是同一个量的一对写法，先换掉一侧就认不出是一对了。
+      1. 中文单位词（9英尺），这类写法不进符号正则。
+      2. 数值范围（0.8–1.0 lb）整体处理，否则只有后一个值会被换算。
+      3. 尺寸序列（20.0 × 16.0 × 1.69 in）整体处理，同上：单值正则会只吃掉最后一个数。
+      4. 英尺英寸合写其次，否则 2'-0" 里的 0" 会先被换掉，留下 2'-0mm。
+      5. 英寸先于英尺，否则 4'' 会被当成 4 英尺（差 12 倍）。
+      6. 英寸缩写（4in / 4 in. / 4 IN）单独一条，不能用忽略大小写的 in。
+      7. 单独英尺最后，此时带英寸符号的已经被吃干净了。
     """
     if not text:
         return text
 
-    # 0) 中文写法的英制单位（9英尺 / 25磅）。放在最前面：
+    # 0) 双标注去重：508 × 406 × 42.9 mm (20.0 × 16.0 × 1.69 in)
+    #    只留公制那一侧，括号里的英制不再单独换算成重复值
+    text, _ = dedupe_dual_units(text, UNIT_METRIC)
+
+    # 1) 中文写法的英制单位（9英尺 / 25磅）。放在最前面：
     #    这类写法不进 IMPERIAL_RE，不先处理就一路过关，最后图纸上印着「9英尺」。
     def repl_cn(m):
         try:
@@ -447,7 +751,7 @@ def convert_to_metric(text):
 
     text = CN_IMP_RE.sub(repl_cn, text)
 
-    # 1) 数值范围：0.8–1.0 lb。必须整体处理，否则只有后一个值会被换算
+    # 2) 数值范围：0.8–1.0 lb。必须整体处理，否则只有后一个值会被换算
     def repl_range(m):
         plan = _unit_plan(m.group("unit"))
         if not plan:
@@ -463,7 +767,28 @@ def convert_to_metric(text):
 
     text = RANGE_RE.sub(repl_range, text)
 
-    # 2) 英尺 + 英寸合写：整体算成毫米
+    # 3) 尺寸序列：20.0 × 16.0 × 1.69 in
+    #    单位只在末尾写一次，所以必须整体换算；交给单值规则的话，
+    #    只会把紧贴 in 的最后一个数换掉，前两个还是英寸值却没了单位标签。
+    #    换算后后缀只留一个（中文图纸的写法就是 508 × 406 × 42.9 mm）。
+    def repl_seq(m):
+        plan = _unit_plan(m.group("unit"))
+        if not plan:
+            return m.group(0)
+        factor, fmt, suffix = plan
+
+        def one(tok):
+            try:
+                return fmt(_imp_value(tok) * factor)
+            except Exception:
+                return None
+
+        body = _seq_repl(m.group("nums"), _PAIR_NUM_RE, one)
+        return m.group(0) if body is None else body + suffix
+
+    text = _SEQ_IMP_RE.sub(repl_seq, text)
+
+    # 4) 英尺 + 英寸合写：整体算成毫米
     def repl_ft_in(m):
         try:
             total = float(m.group("ft")) * 12 + _imp_value(m.group("inch"))
@@ -473,7 +798,7 @@ def convert_to_metric(text):
 
     text = FT_IN_RE.sub(repl_ft_in, text)
 
-    # 2) 英寸 / 磅 / 盎司 / ft 单词写法
+    # 5) 英寸 / 磅 / 盎司 / ft 单词写法
     #
     # 为什么英寸要排在单独英尺前面：
     #   4'' 这种写法（两个单引号表示英寸，ASCII 图纸最常见）如果先过 FT_RE，
@@ -503,7 +828,7 @@ def convert_to_metric(text):
 
     text = IMPERIAL_RE.sub(repl, text)
 
-    # 3) 英寸缩写：4in、4 in.、4 IN
+    # 6) 英寸缩写：4in、4 in.、4 IN
     def repl_abbr(m):
         if _is_thread_code(m):
             return m.group(0)
@@ -515,7 +840,7 @@ def convert_to_metric(text):
 
     text = IN_ABBR_RE.sub(repl_abbr, text)
 
-    # 4) 单独英尺：5'、12.5'、8’
+    # 7) 单独英尺：5'、12.5'、8’
     def repl_ft(m):
         try:
             val = float(m.group("num"))
@@ -557,6 +882,13 @@ _METRIC_RANGE_RE = re.compile(
 # 中文写法的公制单位：25毫米 / 3千克 / 1.5 公斤
 CN_MET_RE = re.compile(
     r"(?<![\d.])(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>毫米|千克|公斤)")
+
+# 公制序列：508 × 406 × 42.9 mm（对称于上面的 _SEQ_IMP_RE，方向反过来）
+_SEQ_MET_RE = re.compile(
+    r"(?<![a-z0-9.,])"
+    r"(?P<nums>" + _METRIC_NUM + r"(?:" + _SEQ_SEP + _METRIC_NUM + r")+)"
+    r"\s*(?P<unit>[mM][mM]|毫米|[kK][gG]|千克|公斤)")
+_METRIC_NUM_RE = re.compile(_METRIC_NUM)
 
 
 def _fmt_inch(v):
@@ -625,10 +957,11 @@ def has_metric(text):
 
 def convert_to_imperial(text):
     """
-    公制换算成英制。顺序同 convert_to_metric：先中文单位词、再范围、再单值。
+    公制换算成英制。顺序同 convert_to_metric：先去重、再中文单位词、再范围、再序列、再单值。
 
     范围要整体处理：写「10–12 mm」时如果逐值替换，会得到
     「0.39"–12"」这种事 —— 前一个换了、后一个还是毫米的数值顶着英寸符号。
+    序列同理（508 × 406 × 42.9 mm），不整体处理就只有最后一个数被换掉。
     """
     if not text:
         return text
@@ -642,7 +975,12 @@ def convert_to_imperial(text):
     def _out(val, kind):
         return _fmt_inch_text(val) if kind == "in" else _fmt_lb(val) + " lb"
 
-    # 0) 中文单位词
+    # 0) 双标注去重：只留英制那一侧
+    #    反方向（公制图出英制版）用的是同一套判定，两边规则必须对称，
+    #    否则同一份文件在两个方向上的处理会不一致，客户没法预期。
+    text, _ = dedupe_dual_units(text, UNIT_IMPERIAL)
+
+    # 1) 中文单位词
     def repl_cn(m):
         try:
             # 千分位要去掉再说：「2,210 磅」是两千二百一十磅
@@ -654,7 +992,7 @@ def convert_to_imperial(text):
 
     text = CN_MET_RE.sub(repl_cn, text)
 
-    # 1) 范围
+    # 2) 范围
     def repl_range(m):
         factor, kind = _plan(m.group("unit"))
         try:
@@ -669,7 +1007,25 @@ def convert_to_imperial(text):
 
     text = _METRIC_RANGE_RE.sub(repl_range, text)
 
-    # 2) 单值
+    # 3) 尺寸序列：508 × 406 × 42.9 mm
+    #    英制这边每个尺寸各带英寸符（48" × 40"），不像公制只在末尾写一次 mm，
+    #    所以逐个加符号，末尾不再补 —— 补了就是 48" × 40"" 两个符号
+    def repl_seq(m):
+        factor, kind = _plan(m.group("unit"))
+
+        def one(tok):
+            try:
+                v = float(tok.replace(",", ""))
+            except Exception:
+                return None
+            return _out(v * factor, kind)
+
+        body = _seq_repl(m.group("nums"), _METRIC_NUM_RE, one)
+        return m.group(0) if body is None else body
+
+    text = _SEQ_MET_RE.sub(repl_seq, text)
+
+    # 4) 单值
     def repl(m):
         factor, kind = _plan(m.group("unit"))
         try:
@@ -1035,7 +1391,14 @@ def verify_metric_output(src, out, dst="zh", page=None, report=None,
             note("fix", i18n.T("小数位不符合规定位数，已统一"))
             fixed = nf
 
-    # ---- 2) 漏换算复核 ----
+    # ---- 2) 双标注去重 + 漏换算复核 ----
+    # 先单独做一遍去重，且**不记问题**：括号内外本来就是同一个尺寸的两种写法，
+    # 收掉重复的一侧不改变任何数值，不是模型的错，写进复核清单只会让用户
+    # 看到一堆「已修正」而不知道该改什么。
+    # 不先做这一步的话，下面的「再跑一遍有没有变化」会把去重误报成
+    # 「有英制数值没换算，已补算」—— 报文和实际发生的事对不上。
+    fixed = dedupe_dual_units(fixed, mode)[0]
+
     # convert_units 对白名单（NPT 1/2"、1/4"-20）不动，所以「再跑一遍有没有变化」
     # 精确对应「还有该换没换的」，不会把故意保留的螺纹代号误报成漏换算。
     cf = convert_units(fixed, mode)
@@ -2425,14 +2788,21 @@ class Translator:
         """
         if not src:
             return True
+        # 双标注的原文先按目标单位去重：508 × 406 × 42.9 mm (20.0 × 16.0 × 1.69 in)
+        # 在公制模式下最终只剩公制那一侧，括号里那三个英制数不该再要求出现。
+        # 不去这一步的话，模型只要写出干净的单制句子（这是我们要的结果），
+        # 就会被判「数字对不上」退回原文 —— 正确的译法反而过不了。
+        base = src
+        if self.unit_mode in (UNIT_METRIC, UNIT_IMPERIAL):
+            base, _ = dedupe_dual_units(src, self.unit_mode)
         # 两套待验写法：原文本身 / 按当前输出单位换算后
-        variants = [src]
-        conv = src
-        if self.unit_mode == UNIT_METRIC and has_imperial(src):
-            conv = convert_to_metric(src)
-        elif self.unit_mode == UNIT_IMPERIAL and has_metric(src):
-            conv = convert_to_imperial(src)
-        if conv != src:
+        variants = [base]
+        conv = base
+        if self.unit_mode == UNIT_METRIC and has_imperial(base):
+            conv = convert_to_metric(base)
+        elif self.unit_mode == UNIT_IMPERIAL and has_metric(base):
+            conv = convert_to_imperial(base)
+        if conv != base:
             variants.append(conv)
 
         def _all_in(v):
