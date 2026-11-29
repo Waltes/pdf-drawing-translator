@@ -168,7 +168,8 @@ _FT_MARK = r"(?:['’′])"
 #   1.5        小数
 # 分支顺序不能乱：混合分数的几种写法必须排在纯分数前面，
 # 否则 1-1/2" 会先被 \d+/\d+ 抓成 1/2"，算出 12.70mm 而不是 38.10mm。
-_IMP_NUM = r"(?:\d+\s*-\s*\d+/\d+|\d+\s+\d+/\d+|\d+/\d+|\d+\.\d+|\d+)"
+_IMP_NUM = (r"(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?"
+            r"|\d+\s*-\s*\d+/\d+|\d+\s+\d+/\d+|\d+/\d+|\d+\.\d+|\d+)")
 
 # 数字左边允许紧贴什么 —— 这条断言决定了「漏算」还是「误算」
 #
@@ -251,7 +252,8 @@ IN_ABBR_RE = re.compile(
 # 只认完整词（英尺/英寸），不认单字「寸」「尺」——那在管材里是市制俗称，
 # 2寸管对应的是 DN50，按 2×25.4 算会得到一根不存在的管子。
 CN_IMP_RE = re.compile(
-    r"(?<![\d.])(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>英尺|英寸|磅|盎司)")
+    r"(?<![\d.])(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"\s*(?P<unit>英尺|英寸|磅|盎司)")
 
 
 def _imp_value(num_text):
@@ -264,6 +266,10 @@ def _imp_value(num_text):
     不能直接删空格：删完 "1 1/2" 会变 "11/2"，算成 5.5 英寸，差 4 倍。
     """
     s = re.sub(r"\s+", " ", str(num_text).strip())
+    # 千分位先去掉：2,210 是两千二百一十，不是 2 后面跟 210。
+    # 不去掉的话正则只吃到最后三位，「2,210 lb」会被算成 95.25kg，
+    # 差了 22 倍（2026-11-29 在 RFQ 第 8 页实测到）。
+    s = s.replace(",", "")
     s = re.sub(r"^(\d+) (\d+)/(\d+)$", r"\1-\2/\3", s)      # 1 1/2 → 1-1/2
     s = re.sub(r"^(\d+)\s*-\s*(\d+)/(\d+)$", r"\1-\2/\3", s)  # 1 - 1/2 → 1-1/2
     if "-" in s:
@@ -424,7 +430,8 @@ def convert_to_metric(text):
     #    这类写法不进 IMPERIAL_RE，不先处理就一路过关，最后图纸上印着「9英尺」。
     def repl_cn(m):
         try:
-            val = float(m.group("num"))
+            # 千分位要去掉再说：「2,210 磅」是两千二百一十磅
+            val = float(m.group("num").replace(",", ""))
         except Exception:
             return m.group(0)
         unit = m.group("unit")
@@ -638,7 +645,8 @@ def convert_to_imperial(text):
     # 0) 中文单位词
     def repl_cn(m):
         try:
-            val = float(m.group("num"))
+            # 千分位要去掉再说：「2,210 磅」是两千二百一十磅
+            val = float(m.group("num").replace(",", ""))
         except Exception:
             return m.group(0)
         factor, kind = _plan(m.group("unit"))
@@ -2327,6 +2335,38 @@ class Translator:
         return Translator._num_close_val(want, out)
 
     @staticmethod
+    def _dim_hit(token, src, out):
+        """
+        token 这个数字，是不是 3D / 2D 里的维度数，而译文用了中文说法（三维 / 二维）。
+
+        为什么需要这条例外：3D、2D 是英文缩写，正确译法就是「三维」「二维」，
+        数字本身不该再出现。但数字保真校验是逐字找数字，于是
+        「3D STEP model, steel plate DXF, 2D drawing sheets (Section 10)」
+        译成「三维 STEP 模型、钢板 DXF、二维图纸（第 10 节）」会被判「数字对不上」，
+        打回重译；重译提示又要求「数字与原文一致」，模型越改越不敢用中文说法，
+        最后整条退回原文，页面上留一句英文 —— 2026-11-29 实测复现。
+
+        判据三条，缺一不可，避免变成给数字开后门：
+          · token 必须是 3 或 2；
+          · 原文里这个数字**只**以 ND 形式出现。像「3 个 3D 零件」，3 还当数量用，
+            就不豁免，真丢一个数量照样要拦；
+          · 译文里确实出现了对应的中文说法。
+        """
+        out = out or ""
+        src = src or ""
+        if not out or token not in ("3", "2"):
+            return False
+        tag, words = (("3D", ("三维", "立体")) if token == "3"
+                      else ("2D", ("二维", "平面")))
+        dim = re.compile(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % tag, re.I)
+        if not dim.search(src):
+            return False
+        # 原文里这个数字还有别的独立用法（3 个零件、3.05 mm），不豁免
+        if re.search(r"(?<![A-Za-z0-9])%s(?![Dd])" % token, src):
+            return False
+        return any(w in out for w in words)
+
+    @staticmethod
     def _month_hit(token, src, out):
         """
         token 这个数字，是不是「某月」的月份数，并且译文用了英文月份名。
@@ -2415,6 +2455,9 @@ class Translator:
                     continue
                 # 月份换成英文月名：11月 → November，数字本身不该再出现
                 if self._month_hit(n, v, out):
+                    continue
+                # 维度缩写写成中文：3D → 三维、2D → 二维，数字本身不该再出现
+                if self._dim_hit(n, v, out):
                     continue
                 return False
             return True

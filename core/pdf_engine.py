@@ -84,13 +84,39 @@ ASCII_ONLY_RE = re.compile(r"[\x00-\x7f]*\Z")
 ID_ONLY_RE = re.compile(r"^(?:[A-Z]{1,4}[-\s]?\d+[A-Za-z0-9\-\/\.]*|[A-Z]|[A-Z](?:-[A-Z])+"
                         r"|\d+[A-Za-z]{0,2}|[A-Za-z]{1,2}\d{1,3})$")
 
+# 联系方式不是「没翻」而是「翻了就错」：邮箱、@handle、网址。
+# @handle 允许带空格的人名（图纸和技术文件里常见 "@Alex Rausch" 这种
+# 「邮箱前缀 + 姓名」的写法，前半段是账号、后半段是人名，整条都不该进译文）。
+#
+# 文件名也算同一类：交付物清单里的 DES-FFW-40-C_RevC.step、
+# DES-FFW-40-C_plate_cut_profile.dxf、..._drawings.pdf 翻成中文没有任何意义，
+# 留在未译清单里却会让用户以为正文漏翻了（2026-11-29 真翻译实测 8 条未译里
+# 有 3 条是这种东西）。
+NO_TRANSLATE_RE = re.compile(
+    r"^(?:@[A-Za-z0-9_.\-]+(?:\s+[A-Za-z0-9_.\-]+)*"
+    r"|[A-Za-z0-9_.\-+]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+"
+    r"|(?:https?://|www\.)\S+"
+    r"|[A-Za-z0-9_.\-]+\.(?:step|stp|igs|iges|stl|obj|3dm|sldprt|sldasm"
+    r"|dxf|dwg|pdf|docx?|xlsx?|pptx?|zip|rar|7z|csv|txt|png|jpe?g|tiff?"
+    r"|mp4|mov|avi))$", re.IGNORECASE)
+
 
 def is_identifier(text: str) -> bool:
-    """判断这串文字是不是图号/修订号/型号这类标识符（不需要翻译）"""
+    """判断这串文字是不是图号/修订号/型号/联系方式这类不需要翻译的串"""
     t = (text or "").strip()
-    if not t or len(t) > 16:
+    if not t:
         return False
     if has_chinese(t):
+        return False
+    # 联系方式类先判：邮箱、@handle、网址。
+    # 它们不是「没翻」而是「翻了就错」——把 @Alex Rausch 译成中文人名，
+    # 或者留在未译清单里让用户去追一条本不该翻的东西，都是噪音。
+    # 2026-11-29 实测：RFQ 第 1 页 28 条目标里有 1 条是 @Alex Rausch，
+    # 它同时占了未译清单一项、还触发一条 residue 复核项。
+    # 必须放在长度上限之前：邮箱大多超过 16 字符，否则又会被放回去翻译。
+    if NO_TRANSLATE_RE.match(t):
+        return True
+    if len(t) > 16:
         return False
     return bool(ID_ONLY_RE.match(t))
 
@@ -832,7 +858,8 @@ def plan_group(g, text, obstacles=(), policy=None):
     return out
 
 
-def write_paragraph(page, lines, new_text, out_layout=None, policy=None):
+def write_paragraph(page, lines, new_text, out_layout=None, policy=None,
+                    obstacles=()):
     """
     整段译文写回：按原来的行数、每行宽度重新断行，再逐行放回原来的 baseline。
 
@@ -856,7 +883,32 @@ def write_paragraph(page, lines, new_text, out_layout=None, policy=None):
 
     if len(new_text) <= 26 and len(lines) <= 2:
         box = max(g.rect.width for g in lines)
-        size = fit_font_size(font, new_text, lines[0].size, box)
+        right = max(g.rect.x1 for g in lines)
+        top = min(g.rect.y0 for g in lines)
+        bot = max(g.rect.y1 for g in lines)
+        # 右邻文字有多远。图纸上标注周围通常空着，允许适度溢出没问题；
+        # 但表格和列表里右边就是相邻列的内容，25% 的溢出空间会直接把字
+        # 压到对方身上 —— 2026-11-29 实测：RFQ 第 2 页一格中文越过列线 19pt，
+        # 把 Qty 列的「1」整个盖住，读起来像「1」丢了。
+        # 所以只有确认右边没东西时才吃溢出余量，有东西就按实际净空算，
+        # 一分不许越过。
+        room = None
+        for ob in obstacles or ():
+            try:
+                if ob.x0 <= right - 1:              # 不在本行右侧
+                    continue
+                if ob.y1 <= top + 1 or ob.y0 >= bot - 1:   # 不在同一行带内
+                    continue
+            except AttributeError:
+                continue
+            gap = ob.x0 - right
+            room = gap if room is None else min(room, gap)
+        if room is None:
+            size = fit_font_size(font, new_text, lines[0].size, box)
+        else:
+            avail = box + max(room - 2.0, 0.0)      # 留 2pt 净空
+            size = fit_font_size(font, new_text, lines[0].size, avail,
+                                 overflow=1.0)
         # 只有「合成一行还看得清」时才合成；缩得太厉害就退回按行回填，
         # 宁可两行，也不要把字缩到看不清
         if size >= lines[0].size * 0.8:
@@ -1457,7 +1509,9 @@ def _rewrite_record(doc, rec, new_text, policy=None):
         if rec.get("kind") == "para":
             _erase_rects(page, stale)
             lay = {}
-            write_paragraph(page, obj, new_text, out_layout=lay, policy=policy)
+            # 重写也按同一套净空规则：右边有字就不许溢出压上去
+            write_paragraph(page, obj, new_text, out_layout=lay, policy=policy,
+                            obstacles=text_obstacles(page))
             inks = [r for r in (rec.get("rect"),) if r is not None]
             for g, seg in (lay.get("parts") or []):
                 ir = _ink_rect(font_for(seg), [seg],
@@ -2095,11 +2149,17 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                 to_erase.extend(stale_entries)
                 erase_text(page, to_erase)
 
+                # 障碍只算一次：本页该擦的原字已经擦掉了，还留在页面上的
+                # 都是不翻译的（型号、纯数字、编号），正是绝不能被压住的东西。
+                # 逐段重扫一遍 get_text 会让整份文件的耗时从 85s 涨到 222s
+                # （2026-11-29 实测），所以这里算一次，写完再把新字的位置补进去。
+                para_obs = text_obstacles(page) if para_entries else []
                 for p, txt, src, lang in para_entries:
                     lay = {}
                     all_report.append((page_no + 1,) +
                                       write_paragraph(page, p, txt, out_layout=lay,
-                                                      policy=policy))
+                                                      policy=policy,
+                                                      obstacles=para_obs))
                     stat["translated"] += 1
                     # 整段占的是一组行，取并集当作回读区域
                     pr = pymupdf.Rect(p[0].rect)
@@ -2115,6 +2175,8 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                                        g.origin, g.angle)
                         if ir is not None:
                             inks.append(ir)
+                        # 这一版新写出去的字也是障碍：后面的段不能压上来
+                        para_obs.append(ir if ir is not None else g.rect)
                     mark = {"page": page_no + 1, "rect": pr, "ink": inks,
                             "out": txt, "src": src}
                     marks.append(mark)

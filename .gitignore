@@ -117,3 +117,10 @@ _slant_probe.json
 # 转 Word 的验收产物（_word_check.py 生成，每跑一次几十兆）
 _word/
 _probe_word/
+
+# 基线跑出来的成品与截图（_text_baseline.py / _ocr_baseline.py 生成）。
+# 脚本进仓库，产物不进：同一份文件重跑一次就是几十兆。
+_text_out/
+_ocr_out/
+_ocr_out_dyn/
+_newpdf/
