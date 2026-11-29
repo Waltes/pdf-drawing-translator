@@ -143,7 +143,7 @@ a = Analysis(
                    # 第二张工作表的引擎：app.py 在方法里才引用，静态分析容易漏，
                    # 漏了就是「源码能跑、打包后切到表格页报缺组件」
                    "xcore", "xcore.bridge", "xcore.engine", "xcore.guard",
-                   "xcore.units", "xcore.fit", "openpyxl",
+                   "xcore.units", "xcore.fit", "xcore.casing", "openpyxl",
                    # 冻结后 core/ 不在磁盘上，xcore/units.py 靠 importlib
                    # 动态取内核常量，静态分析追不到这条路径，显式收进来。
                    "core.translate"]

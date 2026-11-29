@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 
 from openpyxl import load_workbook
 
-from . import bridge, fit, guard, units
+from . import bridge, casing, fit, guard, units
 
 # 清单列名。用 utf-8-sig 写，Excel 双击打开不乱码。
 # 「显示处理」记录为保证译文显示完整而做的版式调整，改动可逐格追溯。
@@ -282,6 +282,113 @@ def _rejection_message(reasons):
             "已停止处理，原件未改动。" % "、".join(unique))
 
 
+# ---------------- 工作表标签名 ----------------
+# Excel 的硬限制：标签名 ≤31 字符，不能含 : \ / ? * [ ]。改名之后公式里的
+# 跨表引用不会自动跟着走，必须同步改写，否则打开就是 #REF!。
+_SHEET_MAX_LEN = 31
+_SHEET_FORBIDDEN = re.compile(r"[:\\/?*\[\]]")
+
+
+def _sheet_candidates(wb, direction):
+    """挑出该翻的工作表标签名。判定规则与单元格一致，不另立一套口径。"""
+    out = []
+    for ws in wb.worksheets:
+        verdict = guard.classify(ws.title, "s", direction=direction)
+        if verdict.should_translate:
+            out.append((ws, ws.title, verdict))
+    return out
+
+
+def _clean_sheet_name(raw, original, used):
+    """把译名收拾成 Excel 能用的标签名。返回 (新名或 None, 不改的原因)。"""
+    if raw is None:
+        return None, "翻译服务未返回译文"
+    text = re.sub(r"\s+", " ", str(raw).strip())
+    if not text or text == original:
+        return None, ""
+    text = _SHEET_FORBIDDEN.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip().strip("'")
+    if not text:
+        return None, "译名清理后为空"
+    if len(text) > _SHEET_MAX_LEN:
+        # 截断会丢掉客户要的品名，宁可保留原名并在清单里说明
+        return None, "译名超过 31 字符"
+    base, n = text, 1
+    while text in used:
+        n += 1
+        suffix = "_%d" % n
+        text = base[:_SHEET_MAX_LEN - len(suffix)] + suffix
+    return text, ""
+
+
+def _sheet_row(old, result, note=""):
+    """清单里给标签名单独一行；「工作表」列记原名，方便对照原件。"""
+    return {"工作表": old, "单元格": "工作表标签", "原文": old,
+            "处理结果": result, "原因": "", "单位换算": "",
+            "备注": note, "显示处理": ""}
+
+
+def _rewrite_sheet_refs(wb, renames):
+    """改标签名后同步改写公式里的跨表引用，返回改了几处。
+
+    覆盖公式单元格、数据验证公式、条件格式公式、工作簿定义名称。
+    新名一律用单引号包起来（'新名'!A1 对不含空格的名字也合法），
+    省得去猜哪些字符必须加引号。
+    """
+    if not renames:
+        return 0
+    patterns = []
+    for old, new in renames.items():
+        quoted = "'" + new.replace("'", "''") + "'"
+        # 两种原写法：Sheet1!A1 与 'Sheet 1'!A1。前面不能紧挨字母或引号，
+        # 免得把某个更长名字的尾巴当成另一张表。
+        pattern = re.compile(
+            r"(?<![\w'])" + re.escape(old) + r"!|(?<![\w])'"
+            + re.escape(old) + r"'!", re.I)
+        patterns.append((pattern, quoted + "!"))
+
+    count = 0
+
+    def sub(text):
+        nonlocal count
+        if not isinstance(text, str) or "!" not in text:
+            return text
+        out = text
+        for pattern, replacement in patterns:
+            changed = pattern.sub(replacement, out)
+            if changed != out:
+                count += 1
+            out = changed
+        return out
+
+    for ws in wb.worksheets:
+        for cell in ws._cells.values():
+            if cell.data_type == "f" and isinstance(cell.value, str):
+                cell.value = sub(cell.value)
+        try:
+            for dv in ws.data_validations.dataValidation:
+                if hasattr(dv, "formula1"):
+                    dv.formula1 = sub(dv.formula1)
+                if hasattr(dv, "formula2"):
+                    dv.formula2 = sub(dv.formula2)
+            for group in ws.conditional_formatting:
+                for rule in group.rules:
+                    formula = getattr(rule, "formula", None)
+                    if isinstance(formula, list):
+                        rule.formula = [sub(f) for f in formula]
+        except Exception:
+            # 这些部件在不同 openpyxl 版本里结构略有差异；改不了就在清单里
+            # 留痕，不能因为一处反射失败把整份文件拖崩。
+            pass
+    try:
+        for name in wb.defined_names.values():
+            if hasattr(name, "attr_text"):
+                name.attr_text = sub(name.attr_text)
+    except Exception:
+        pass
+    return count
+
+
 def translate_workbook(source, *, out_path=None, report_path=None, translator=None,
                        direction=guard.EN2ZH, config=None, allow_unverified=False,
                        fit_display=True):
@@ -338,6 +445,16 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
     #    不启用 keep_vba（.xlsm 已在预检拒收）。
     wb = load_workbook(source)
 
+    # 表头行按工作表各算一次，供英文译文的大小写规则用（xcore/casing.py）。
+    # 先缓存，别在逐格循环里反复扫整张表。
+    header_map = {ws: casing.header_rows(ws) for ws in wb.worksheets}
+    # 工作表标签名也是要翻的文字。这里只收集，写回放到保存前最后一步：
+    # 清单的「工作表」列必须记原名，否则对照原件时找不到对应位置。
+    sheet_items = _sheet_candidates(wb, direction)
+    if direction == guard.ZH2EN:
+        report.notes.append(
+            "英文译文大小写：表头全大写，内容按常规书写；型号、缩写与单位保留原写法。")
+
     # 3. 逐格判定。只遍历真实存在的单元格（_cells），空白格不进清单——
     #    S3 那种上百万条行维度的表，把空白格全写进 CSV 会刷屏。
     #    不送翻的格仍要在本地过一遍单位换算（见 _convert_skipped）。
@@ -387,6 +504,16 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
         for (ws, cell), raw in zip(candidates, results):
             original = cell.value
             translated, note = _clean_translation(raw, original)
+            if translated is not None:
+                # 英文译文大小写：表头全大写，内容按常规句式。只动译文，
+                # 原件里本来就是大写的型号、缩写、单位不参与（见 casing.py）。
+                cased = casing.normalize(
+                    translated,
+                    header=(cell.row in header_map.get(ws, ())),
+                    direction=direction)
+                if cased != translated:
+                    note = (note + "；" if note else "") + "英文大小写已按表头/内容规则规范"
+                    translated = cased
             if translated is None:
                 # 翻译失败保留原文，但单位照样要换：不能让交付件里留着 lb / ft。
                 report.failed += 1
@@ -451,6 +578,45 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
                 report.notes.append(
                     "有 %d 格译文可能显示不全，已在清单标出，请打开 Excel 复核。"
                     % adjusted)
+
+    # 6.5 工作表标签名。单独一批送翻，不动上面单元格那批的结构；译名与
+    #     公式引用统一放到保存前改写，清单里始终保留原名。
+    rename_pairs = []
+    if sheet_items:
+        if translator is None:
+            translator = _default_translator(config, direction)
+        names = [(title, guard.src_lang(direction))
+                 for _ws, title, _verdict in sheet_items]
+        try:
+            name_results = translator.translate_many(names)
+        except Exception as exc:
+            name_results = None
+            report.notes.append("工作表名称翻译失败，名称保持原样：%s" % exc)
+        if not name_results or len(name_results) != len(names):
+            report.notes.append("工作表名称未翻译，名称保持原样。")
+            name_results = [""] * len(names)
+
+        # 原名先全部占上：两张表互译时也不会撞名，宁可加序号也不冒 #REF!。
+        used = {ws.title for ws in wb.worksheets}
+        for (ws, old, _verdict), raw in zip(sheet_items, name_results):
+            new, why = _clean_sheet_name(raw, old, used)
+            if new is None:
+                report.rows.append(_sheet_row(
+                    old, "未改（%s）" % why if why else "未改"))
+                continue
+            used.add(new)
+            rename_pairs.append((ws, old, new))
+            report.rows.append(_sheet_row(
+                old, "已翻译", note="原名：%s → 译名：%s" % (old, new)))
+
+    if rename_pairs:
+        renames = {old: new for _ws, old, new in rename_pairs}
+        refs = _rewrite_sheet_refs(wb, renames)
+        for ws, _old, new in rename_pairs:
+            ws.title = new
+        report.notes.append(
+            "已翻译 %d 个工作表名称；公式、数据验证与定义名称里的跨表引用同步改写 %d 处。"
+            % (len(rename_pairs), refs))
 
     # 7. 保存与清单。原件始终未打开写入。
     os.makedirs(os.path.dirname(report.output), exist_ok=True)

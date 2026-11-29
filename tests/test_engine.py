@@ -381,8 +381,8 @@ class TestDisplayFit(unittest.TestCase):
         report = self.run_engine()
         self.assertEqual(report.translated, 1)
         wb = load_workbook(report.output)
-        ws = wb["测试记录"]
-        self.assertEqual(ws["B1"].value, self.LONG_EN)
+        ws = wb.active  # 标签名现在也会翻译，按原名索引会失效
+        self.assertEqual(ws["B1"].value, self.LONG_EN.upper())  # 表头按口径全大写
         self.assertTrue(ws["B1"].alignment.wrap_text)
         self.assertEqual(ws["B1"].alignment.horizontal, "center")  # 其余对齐不动
         self.assertGreater(ws.row_dimensions[1].height, 54)
@@ -397,8 +397,8 @@ class TestDisplayFit(unittest.TestCase):
     def test_fit_can_be_turned_off(self):
         report = self.run_engine(fit_display=False)
         wb = load_workbook(report.output)
-        ws = wb["测试记录"]
-        self.assertEqual(ws["B1"].value, self.LONG_EN)
+        ws = wb.active  # 标签名现在也会翻译，按原名索引会失效
+        self.assertEqual(ws["B1"].value, self.LONG_EN.upper())  # 表头按口径全大写
         self.assertFalse(bool(ws["B1"].alignment.wrap_text))
         self.assertEqual(ws.row_dimensions[1].height, 54)
         self.assertEqual(ws.column_dimensions["B"].width, 20)
@@ -413,7 +413,7 @@ class TestDisplayFit(unittest.TestCase):
         report = engine.translate_workbook(
             self.src, out_path=self.out, direction=guard.ZH2EN, translator=stub)
         wb = load_workbook(report.output)
-        ws = wb["测试记录"]
+        ws = wb.active  # 标签名现在也会翻译，按原名索引会失效
         self.assertFalse(bool(ws["B1"].alignment.wrap_text))
         self.assertEqual(ws.row_dimensions[1].height, 54)
         wb.close()

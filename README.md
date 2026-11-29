@@ -49,7 +49,11 @@ block marked inch will order 38.10 inches, which is twenty-five times the materi
 - Translation direction is one drop-down shared by both worksheets.
 - A second worksheet translates `.xlsx` workbooks in place: formulas, numbers, model
   codes and cell formatting stay untouched, non-metric values become `KG / MM / N`,
-  and a per-cell review CSV is written next to the output.
+  and a per-cell review CSV is written next to the output. Worksheet tab names are
+  translated too (cross-sheet references in formulas are rewritten in step), and for
+  Chinese-to-English output the headers stay in capitals while body cells use normal
+  sentence casing; acronyms, units and part codes keep their original writing.
+  PDF drawing output is not affected by these worksheet-only rules.
 - Interface available in Chinese and English, switchable at runtime.
 - Three translation channels: local glossary, AI endpoint, free machine translation.
 - Can run entirely offline when pointed at a local model (ollama, LM Studio, vLLM).
