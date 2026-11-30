@@ -108,14 +108,29 @@ SLANT_MAX = 78.0      # 超过这个角度算竖排（走竖排那条路）
 VERT_ASPECT = 0.9
 
 # 斜排的二次复核（见 _ink_axis）。OCR 四边形只在「一条字斜着写」时可信；
-# 它把两行水平字框成一条时给的角度纯属噪声（实测 -28.5°，写出来直接冲出页面）。
+# 它把两行水平字框成一条时给的角度纯属噪声。
 # ratio 要够细长才算一条线，角度要和墨迹主轴对得上才算同一件事。
 #
-# 阈值 3.0 是两个实测值之间取的：真斜排 5.23（合成图 24°，一条 8 字中文），
-# 两行水平字被框成一条时 2.18（护栏图纸那条 032*2mm圆管）。取 2.0 会把后者
-# 放进来 —— 那条按 28.5° 写回去，69pt 长的标注立刻斜着冲出页顶。
-SLANT_RATIO = 3.0
+# 2026-11-30 改判：原来取 3.0，把「032*2mm圆管」这条（当时 ratio 2.18）挡在
+# 斜排门外，理由是「它是两行水平字、按 28.5° 写回去会冲出页顶」。重看原件与
+# 输出：它本来就是**一行斜着写**的标注。之所以冲页顶，是当时斜排墨迹框算在
+# 镜像位置、旋转方向反了（那个 bug 已在 ea551d9 修掉）。实测现在按 -28.5°
+# 写出来与原件走向一致、不越界，也不再被折成两行压小字号。
+# 取 2.0 仍在「两行水平字」实测值 2.18 之下，只是不再把这一条挡掉。
+SLANT_RATIO = 2.0
 SLANT_TOL = 22.0
+
+# 字身高度的量法（见 _ink_body_span）。取「包含 95% 墨点的最短区间」当字高：
+# 比例再低会切掉笔画两端（数字的上下沿），高了又会把引线收进来。
+INK_BODY_FRAC = 0.95
+# 与老的「竖直跨度」标度对齐的系数。桌面 5 份转曲图纸 22 页 209 条实测：
+# 新值 ÷ 旧值 中位 0.842，取倒数即 1.19。这里取 1.10 而不是 1.19，
+# 因为标度越接近旧值，同类标注因「各自框宽不同」分化的差距越大：
+# 1.19 时同一块区域三条标注写成 12.5/16.0/16.1，1.10 时是 12.5/14.9/14.9。
+# 代价是整体字号比原来小 7%，严格模式里两条极窄框长句从 4.5pt 掉到 3.5pt。
+INK_BODY_GAIN = 1.10
+# 走向角超过这个度数才做「框 + 角反解」。低于它反解≈框高，会把留白算进字高。
+INK_GEO_MIN_ANGLE = 3.0
 
 _ocr_engine = None
 _font_cjk = None
@@ -1096,21 +1111,17 @@ def _quad_angle(box):
 
 def _fix_ink_for_slanted(text, ink_h, rect):
     """
-    斜排文字的墨迹高修正：按框宽反推真实字高。
+    【已停用，2026-11-30】斜排字高的旧修正，保留只为对照，不要再接回主流程。
 
-    OCR 给的框是轴对齐包围盒。斜着写的标注，纵向尺寸是对角线撑出来的，
-    比真实字高大得多 —— 实测 `ø32*2mm圆管` 沿斜管写，墨迹量出 47.5，
-    同页真标题才 36.8。拿它算字号会写出 38pt 的大字，一条标注折成三行
-    堆在图形上方，比不翻还难看。
+    它按「框宽 ÷ 每字符经验宽度」反推字高，两个短板都在实测里露出来了：
+      · 字符宽度是拍的系数（全角 0.95、半角 0.55），`032*2mm` 这种数字串
+        实际只有 0.4 左右，反推出的字高偏小 —— `ø32*2mm圆管` 量成 11.0，
+        同页同款标注是 16；
+      · 宽高比阈值卡在 3.0，恰好把 `ø20mm排水孔`（3.15）漏在门外，
+        它按框高算得 22.3，写出来比旁边大四成。
 
-    判据两条一起用，缺一条都会误伤：
-      · 框的宽高比在 1.0~3.0。斜排的字横向还是铺开的（实测 1.47、1.49），
-        竖排（`125mm`、`1103mm` 那种）宽高比不到 0.5，绝不能进这里 ——
-        它们的墨迹高是真的，按宽度反推会把尺寸字砍掉一半。
-      · 按墨迹高算，这串字水平排开该有的宽度，框宽连六成都不到。
-        正常横排文字这条不会命中（实测 3.7~9.1 倍的宽高比，远高于阈值）。
-
-    命中就用「框宽 ÷ 每单位墨迹高的横向宽度」反推墨迹高。
+    现在由 `_ink_body_span` 沿字身方向量、`_geo_body_h` 反解，两路取大，
+    不再按字符数猜。见 `_measure_ink_h`。
     """
     s = text or ""
     if not s or ink_h <= 0 or rect.height <= 0 or rect.width <= 0:
@@ -1275,8 +1286,7 @@ def process_page_images(page, translate_fn, used_rects, report,
                                "quad": [pymupdf.Point(clip.x0 + p[0] / zoom,
                                                       clip.y0 + p[1] / zoom)
                                         for p in box],
-                               "ink_h": _fix_ink_for_slanted(text, _ink[0],
-                                                             txt_rect),
+                               "ink_h": _ink[0],
                                "ink_box": _ink[1]})
 
     if not candidates:
@@ -1431,6 +1441,89 @@ def process_page_images(page, translate_fn, used_rects, report,
     return paint_plans(page, plans, report)
 
 
+def _ink_body_span(rgb, clip, box, zoom, frac=INK_BODY_FRAC):
+    """
+    沿「垂直于文字走向」的方向量字身高度。
+
+    为什么不直接量竖直跨度（_measure_ink_h 原来的做法）：
+      · 斜排标注的外接框竖直跨度 = 文字长度×sinθ + 字高×cosθ。
+        一条 30° 的 `ø32*2mm圆管` 实测 47.7pt，而字高只有 15pt —— 拿它算字号，
+        写出来是原件的三倍；反过来按框宽反推又会偏小。同一页里 30° 那条
+        量出 12.1、8° 那条量出 22.3、水平那条量出 16.3，三条同款标注
+        写成 12pt / 22pt / 15pt 三种字号，客户看到的就是「大小不一」。
+      · 框里穿过引线（半径标注、引出线）时，竖直跨度同样被拉长。
+
+    做法：先 PCA 求墨迹主轴（= 文字走向），把墨迹投影到字身方向，
+    取「包含 frac 比例墨点的最短区间」当字高。引线只占少量像素，
+    这段区间会把它排除在外；斜排的投影直接就是字高，不掺角度。
+
+    返回 (字高, 主轴角, 细长比)。墨点太少或算不出来返回 (0, 0, 1)。
+    """
+    np = _numpy()
+    try:
+        x0 = max(int((box.x0 - clip.x0) * zoom), 0)
+        y0 = max(int((box.y0 - clip.y0) * zoom), 0)
+        x1 = min(int((box.x1 - clip.x0) * zoom), rgb.shape[1])
+        y1 = min(int((box.y1 - clip.y0) * zoom), rgb.shape[0])
+        sub = rgb[y0:y1, x0:x1]
+        if sub.size == 0:
+            return 0.0, 0.0, 1.0
+        dark = sub.min(axis=2) < 180
+        ys, xs = np.nonzero(dark)
+        if len(xs) < 24:
+            return 0.0, 0.0, 1.0
+        X = xs - xs.mean()
+        Y = ys - ys.mean()
+        cov = np.cov(np.vstack([X, Y]))
+        w, v = np.linalg.eigh(cov)
+        if w[1] <= 0:
+            return 0.0, 0.0, 1.0
+        ratio = float(np.sqrt(w[1] / max(w[0], 1e-6)))
+        ang = float(np.degrees(np.arctan2(v[1, 1], v[0, 1])))
+        while ang > 90:
+            ang -= 180
+        while ang <= -90:
+            ang += 180
+        th = np.radians(ang)
+        # 字身方向 = 主轴转 90°
+        vx, vy = -np.sin(th), np.cos(th)
+        proj = np.sort(X * vx + Y * vy)
+        n = len(proj)
+        k = max(int(n * frac), 2)
+        if k >= n:
+            span = float(proj[-1] - proj[0])
+        else:
+            span = float((proj[k - 1:] - proj[:n - k + 1]).min())
+        return span / zoom, ang, ratio
+    except Exception:
+        return 0.0, 0.0, 1.0
+
+
+def _geo_body_h(rect, angle):
+    """
+    从「轴对齐外接框 + 文字走向角」反解字高。
+
+    斜着写的矩形，外接框满足
+        W = L·cosθ + h·sinθ
+        H = L·sinθ + h·cosθ
+    两式联立得 h = (H·cosθ − W·sinθ) / (cos²θ − sin²θ)。
+    θ 接近 45° 时分母趋零，误差放大，这时返回 0 让调用方别用。
+
+    OCR 框贴着笔画给，四角会被削掉一点，所以这个值系统性偏小 ——
+    它只用来给「沿字身投影」的测量兜底，不单独当结论。
+    """
+    w, hgt = rect.width, rect.height
+    if w <= 0 or hgt <= 0:
+        return 0.0
+    th = math.radians(abs(angle))
+    c, s = abs(math.cos(th)), abs(math.sin(th))
+    den = c * c - s * s
+    if abs(den) < 0.08:
+        return 0.0
+    h = (hgt * c - w * s) / den
+    return h if h > 0 else 0.0
+
+
 def _measure_ink_h(rgb, clip, box, zoom):
     """
     量一个 OCR 框里实际笔迹的高度（点数）。
@@ -1438,8 +1531,12 @@ def _measure_ink_h(rgb, clip, box, zoom):
     OCR 框是贴着字给的，但带留白：实测 9pt 的框里字只有 5pt 高。按框高定字号
     会写成比原文大四成的一行字，客户看到的就是「字变形了、跟旁边不一样大」。
 
-    只在框内找深色像素，框外的线条不参与。量不出来时按框高七成估 ——
-    这个退路比不估好：估错了只是字号偏大偏小，不估就是框高，偏大更多。
+    两路测量取大者：
+      · 沿字身方向投影（_ink_body_span）—— 斜排、带引线的框都准；
+      · 由框与走向角反解（_geo_body_h）—— 投影被墨点分布带偏时兜底。
+    两路都量不出来时才退回「框高七成」这个经验值。
+
+    只在框内找深色像素，框外的线条不参与。
     """
     np = _numpy()
     ink_h = box.height * 0.72
@@ -1465,6 +1562,19 @@ def _measure_ink_h(rgb, clip, box, zoom):
                     clip.y0 + (y0 + rows[-1] + 1) / zoom)
     except Exception:
         ink_box = None
+    # 两路「字身高度」测量取大者。两者都可能被污染：投影会被笔画分布带偏，
+    # 反解会被框四角被削带偏，但污染的方向不同 —— 取大者比单用一路稳。
+    #
+    # 反解只在「明显倾斜」时才参与：θ 接近 0 时它退化成框高，而框高含两成
+    # 留白，用它等于把老问题请回来（横排本来就靠投影量得准）。
+    body, ang, _ratio = _ink_body_span(rgb, clip, box, zoom)
+    if body > 0:
+        cand = [body * INK_BODY_GAIN]
+        if abs(ang) >= INK_GEO_MIN_ANGLE:
+            geo = _geo_body_h(box, ang)
+            if geo > 0:
+                cand.append(geo)
+        ink_h = max(cand)
     return ink_h, ink_box
 
 
@@ -2576,13 +2686,30 @@ def _plan_slant(c, out, font, fill, space, untranslated):
     L = max(u1 - u0, 1.0)
     h_proj = max(v1 - v0, 1.0)
 
-    if tight:
-        # 四边形带一圈留白，按 0.9 折回字身高度（与横排「框高×0.85」同量级）
+    # 字身高度用哪个量，取决于四边形可不可信：
+    #   · 四边形是**斜的**（有非轴对齐的边）—— 它紧贴这一行字，v 方向跨度
+    #     就是字高，最准。实测 `ø32*2mm圆管` 这条 30° 标注：四边形给 16.7，
+    #     而框里穿着的引线会把「沿字身投影」的量法撑到 31.9。
+    #   · 四边形是轴对齐的 —— 它就是外接框，v 跨度 = 长×sinθ + 字高×cosθ，
+    #     斜排时能大出两三倍，不能用来定字高，改用 ink_h（沿字身投影量）。
+    rotated = False
+    if quad and len(quad) == 4:
+        for i in range(4):
+            p, q = quad[i], quad[(i + 1) % 4]
+            if abs(p.x - q.x) > 0.5 and abs(p.y - q.y) > 0.5:
+                rotated = True
+                break
+    h_meas = c.get("ink_h") or 0.0
+    if rotated:
+        h = h_proj * 0.9      # 四边形带一圈留白，按 0.9 折回字身高度
+    elif h_meas > 0:
+        h = h_meas
+    elif tight:
         h = h_proj * 0.9
     else:
-        h = c.get("ink_h") or 0.0
-        if h <= 0 or h > h_proj:
-            h = h_proj
+        h = h_proj
+        if h_meas > 0 and h_meas < h:
+            h = h_meas
     h = max(min(h, L), 1.0)
 
     cxm = (ink.x0 + ink.x1) / 2.0

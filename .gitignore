@@ -127,3 +127,6 @@ _newpdf/
 
 # 版式复现探针的译文缓存（_probe_layout.py 按原文缓存，重跑不再调接口）
 _probe_cache_*.json
+
+# OCR 字号探针的译文缓存（_probe_ocr_sizes.py）
+_ocr_cache_*.json
