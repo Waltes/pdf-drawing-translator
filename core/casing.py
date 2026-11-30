@@ -215,6 +215,9 @@ def apply_style(text, overrides=None):
     # 先修单位写法：这是量纲，不是风格，两个版次都要过。
     # 放在分支之前，因为通用版走 plain_case 且对「本来就混合大小写」的文本
     # 直接返回 —— 而 2Mm 恰好是混合大小写，从那条路进来永远不会被修。
+    # 重复调用无害（幂等）：译文出口在目标语言不是英文时也会单独调一次，
+    # 那条路没有大小写风格可套、却同样可能带单位。留着这一层是为了让
+    # 任何新调用方都不必记得先修单位。
     text = fix_units(text)
     if not edition.upper_case():
         return plain_case(text)

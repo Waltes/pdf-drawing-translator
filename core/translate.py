@@ -3406,6 +3406,10 @@ class Translator:
             #     全小写 —— 中文源给不出大小写，只能按硬规则统一（全大写，
             #     单位小写），见 core/casing.py。
             localized = typography.localize(new, dst)
+            # 单位写法是量纲不是风格：2Mm 是「兆米」，和毫米差六个数量级。
+            # 放在 dst 判断之外 —— 单位符号在任何目标语言里都是同一个符号，
+            # 将来加日/韩目标时这条不能跟着大小写风格一起被跳过。
+            localized = casing.fix_units(localized)
             if dst == "en":
                 localized = casing.apply_style(
                     localized, getattr(self.glossary, "case_map", None))
@@ -3754,6 +3758,8 @@ class Translator:
                 if self.doc_type != DOC_GENERAL:
                     val = typography.unify_length(val)
                 val = typography.localize(val, dst)
+                # 重译这条例外路径同样要修单位（理由见上面正常出口）
+                val = casing.fix_units(val)
                 if dst == "en":
                     val = casing.apply_style(
                         val, getattr(self.glossary, "case_map", None))
