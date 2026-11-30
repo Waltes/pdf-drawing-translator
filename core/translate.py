@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -39,6 +40,18 @@ from .paths import DATA_DIR
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 CACHE_PATH = os.path.join(DATA_DIR, "cache.json")
 FIXES_PATH = os.path.join(DATA_DIR, "fixes.csv")
+
+# 缓存落盘的节流参数（2026-12-01 加）。
+#
+# 为什么要节流而不是「每次写完就存」：cache.json 是整份重写，上万条时单次
+# 几 MB，逐条写盘会把翻译速度毁掉（模型每秒能出几条，写盘跟不上）。
+# 为什么要存而不是「翻译完再存」：原来只有 GUI 在整批结束后调一次
+# save_cache，脚本、批处理、命令行一律不存 —— 实测 cache.json 一直是
+# 0 条（11-29 的空文件），等于第一层缓存从来没工作过，每跑一次全量重译。
+# 后果客户能直接看到：同一句原文两次跑给出两种译法
+# （`+`/`and`、`Base plan view`/`Foot plan view`）。
+CACHE_SAVE_EVERY = 200      # 新译满这么多条就落盘
+CACHE_SAVE_SECS = 30.0      # 或者距上次落盘超过这么多秒
 
 
 def fixes_paths(drawing=True):
@@ -1750,6 +1763,11 @@ class Translator:
         # 决定读哪几个文件，doc_type 还没定就取文件会读到图纸那份。
         self._load_direction()
         self.cache = self._load_cache()
+        # 缓存落盘状态：攒了几条没存、上次存的时间、并发写保护。
+        # 锁用可重入的 —— _cache_put 持锁时有可能会直接触发 save_cache。
+        self._cache_dirty = 0
+        self._cache_saved_at = time.time()
+        self._cache_lock = threading.RLock()
         self.fixes = self._load_fixes()
         self.stats = {"dict": 0, "online": 0, "llm": 0, "cache": 0, "failed": 0}
         self._last_online_call = 0.0
@@ -1955,16 +1973,74 @@ class Translator:
             return {}
 
     def save_cache(self):
+        """把缓存写回磁盘。整份重写，所以必须在锁里做。
+
+        写成临时文件再替换：写到一半断电/被杀，原来的 cache.json 还是完整的。
+        直接覆盖写会留下一个半截 JSON，下次 _load_cache 解析失败
+        返回 {}，等于白攒的全部译文一次清空。
+        """
+        lock = getattr(self, "_cache_lock", None)
         try:
             os.makedirs(DATA_DIR, exist_ok=True)
+            if lock:
+                lock.acquire()
             items = self.cache
             if len(items) > 20000:          # 控制文件体积
                 items = dict(list(items.items())[-15000:])
                 self.cache = items
-            with open(CACHE_PATH, "w", encoding="utf-8") as f:
-                json.dump({"_sig": self._data_sig(), "items": items}, f, ensure_ascii=False)
+            sig = self._data_sig()
+            tmp = CACHE_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"_sig": sig, "items": items}, f, ensure_ascii=False)
+            os.replace(tmp, CACHE_PATH)
+            self._cache_dirty = 0
+            self._cache_saved_at = time.time()
         except Exception:
             pass
+        finally:
+            if lock:
+                lock.release()
+
+    def _cache_put(self, key, val):
+        """写一条译文进缓存，并决定要不要顺手落盘。
+
+        所有写缓存的地方都必须走这里 —— 直接 `self.cache[key] = val`
+        只改内存，谁不调 save_cache 谁就把这次翻译白翻了（脚本、批处理
+        路径就是这样，实测缓存文件长期 0 条）。
+        """
+        lock = getattr(self, "_cache_lock", None)
+        if lock:
+            lock.acquire()
+        try:
+            self.cache[key] = val
+            self._cache_dirty = getattr(self, "_cache_dirty", 0) + 1
+            due = (self._cache_dirty >= CACHE_SAVE_EVERY
+                   or time.time() - getattr(self, "_cache_saved_at", 0) >= CACHE_SAVE_SECS)
+        finally:
+            if lock:
+                lock.release()
+        if due:
+            self.save_cache()
+
+    def _flush_cache(self, min_items=1):
+        """翻译告一段落时把攒着的写入磁盘。
+
+        为什么要在 translate_many 出口调：那条路是所有翻译的必经点
+        （GUI、脚本、批处理都走它）。靠调用方自己记着 save_cache，
+        历史证明没人记得。
+        """
+        if getattr(self, "_cache_dirty", 0) >= min_items:
+            self.save_cache()
+
+    def _done(self, results):
+        """translate_many 的统一出口：先把攒着的缓存写盘，再返回。
+
+        所有 return 都改成走这里。少接一个出口，就有一条路径的译文只活在
+        内存里 —— 原来只有 GUI 在整批结束后手写一次 save_cache，脚本、
+        批处理、命令行全都没写，实测缓存文件长期 0 条。
+        """
+        self._flush_cache()
+        return results
 
     # ---------------- 第二层：本地词典 ----------------
     def _dict_translate(self, text, src, dst):
@@ -3342,7 +3418,7 @@ class Translator:
         # 单独记一个计数，不塞进 self.stats —— 那个字典的键是固定五个，
         # 界面上要按键取数，多一个键会让统计行读不到数
         self.metric_converted = getattr(self, "metric_converted", 0) + converted
-        return results
+        return self._done(results)
 
     # 一条原文里，除了客户锁定的词以外最多还允许几个汉字。超过就是罗列一大堆
     # 东西的名词串，当句子处理。
@@ -3693,7 +3769,7 @@ class Translator:
                 # 那条被判不合格的结果，等于每次都要重走一遍重译。
                 src_lang, _d = self._resolve(hint)
                 if src_lang and dst:
-                    self.cache[f"{src_lang}>{dst}::{src_text}"] = val
+                    self._cache_put(f"{src_lang}>{dst}::{src_text}", val)
 
         return out
 
@@ -3743,7 +3819,7 @@ class Translator:
                 dict_out, miss_ratio = self._dict_translate(text, src, dst)
                 if self._dict_ok(text, dict_out, dst, miss_ratio):
                     self.stats["dict"] += 1
-                    self.cache[key] = dict_out
+                    self._cache_put(key, dict_out)
                     results[i] = dict_out
                     continue
             pending.append((i, text, src, dst, dict_out))
@@ -3765,7 +3841,7 @@ class Translator:
             for (idx, text, src, dst, dict_out), out in zip(pending, llm_out):
                 if out:
                     self.stats["llm"] += 1
-                    self.cache[f"{src}>{dst}::{text}"] = out
+                    self._cache_put(f"{src}>{dst}::{text}", out)
                     results[idx] = out
                 else:
                     rest.append((idx, text, src, dst, dict_out))
@@ -3799,7 +3875,7 @@ class Translator:
             for idx, text, src, dst, dict_out, out in ex.map(work, pending):
                 if out and self._valid_translation(text, out, dst):
                     self.stats["online"] += 1
-                    self.cache[f"{src}>{dst}::{text}"] = out
+                    self._cache_put(f"{src}>{dst}::{text}", out)
                     results[idx] = out
                 else:
                     self._finalize_fallback(results, idx, text, src, dst, dict_out)
@@ -3813,7 +3889,7 @@ class Translator:
         """
         if dict_out and self._dict_ok(text, dict_out, dst, 0.0):
             self.stats["dict"] += 1
-            self.cache[f"{src}>{dst}::{text}"] = dict_out
+            self._cache_put(f"{src}>{dst}::{text}", dict_out)
             results[idx] = dict_out
             return
         self.stats["failed"] += 1
