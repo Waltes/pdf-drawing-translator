@@ -312,7 +312,74 @@ def clean_ocr_text(text):
     return text
 
 
+# 直径符号被 OCR 读坏，这批图纸上有两种形态：
+#   ø32×2mm圆管  → 032*2mm圆管     （读成数字零）
+#   ø20mm排水孔  → α20mm排水孔      （读成希腊字母 α，三条标注里占两条）
+# 客户的说法是「32 前面那个直径符号，有时候能识别有时候不行」。确实是这样，
+# 因为救它的一直是两条都不牢靠的路：
+#   · 形状那一路（glyphs.complete_symbols）—— 小字不灵。12.5pt 的符号在整页
+#     300dpi 下只有二十来个像素宽，闭运算把中间两个洞糊掉，精判给的是
+#     「洞数 0」「宽高比 2.63」，一个 hit 都出不来（3.05 米护栏第 2 页顶部
+#     三条标注全灭，同一页 18pt 的大字号那条却认得出来 —— 所以看起来像随机）。
+#   · 翻译模型那一路 —— 有上下文时它会自己补个 ø，没上下文就照抄 0。
+#     同一个文档里 `020mm` 出成了 `ø20mm`，`032*2mm` 出成了 `032×2mm`。
+# 两条都靠不住，就得在读字这一端定死：工程标注不写前导零，`032` 不是数字 032。
+_DIA_LEAD_ZERO = re.compile(r"^[0Oo](?=\d)")
+# 只在前段带单位的才认。挡住 `0-3mm`（范围）、零件编号这类，
+# 也挡住 `0.5mm` —— 它的第 2 个字符是小数点，上面那条就匹配不上。
+_DIA_UNIT = re.compile(r'(?:mm|cm|寸|in\b|")', re.I)
+# 别处还出现前导零（`05x05x1.5mm` 里的第二段）说明这张图在补零，
+# 那个 0 就真是零，不是符号 —— 一律不动。
+_DIA_OTHER_ZERO = re.compile(r"[^\d.]0\d")
+# 夹在字中间的 α：（形状那一路可能已经先补了 ø，那就成了 αø）
+_DIA_ALPHA_AFTER_SYM = re.compile(r"α(?=ø)")
+_DIA_ALPHA_BEFORE_NUM = re.compile(
+    r'α(?=\d+(?:\.\d+)?\s*(?:mm|cm|寸|in\b|"))', re.I)
+
+
+def fix_dia_symbols(text):
+    """把 OCR 读坏的直径符号修回来。两件事：
+
+    ① 夹在字中间被读成 α 的 —— `正中开α20mm排水孔`。α 是希腊字母，工程标注
+       里不会长在数字前面；这一批图上 ø 读成 α 已经证实（三条占两条）。
+       顺手把「αø」这种形状那一路补过之后的重影并成一个。
+    ② 打头的 0/O/o —— `032*2mm圆管`、`020mm排水孔`。这是替换不是插入：
+       `032*2mm` 要变成 `ø32*2mm`，多留一个零孔径就错了。
+
+    只动这两处，其余原样返回。
+    """
+    t = (text or "").strip()
+    if not t:
+        return text
+    orig = t
+    # ① α
+    t = _DIA_ALPHA_AFTER_SYM.sub("", t)
+    t = _DIA_ALPHA_BEFORE_NUM.sub("ø", t)
+    # ② 打头的零
+    if (_DIA_LEAD_ZERO.match(t) and _DIA_UNIT.search(t[:16])
+            and not _DIA_OTHER_ZERO.search(t)):
+        t = "ø" + t[1:]
+    return t if t != orig else text
+
+
 _VOCAB = None
+
+
+def _dia_case(src, out):
+    """直径符号的大小写跟原文对齐（原文小写就不许输出成大写）。
+
+    只管符号本身：`Ø`/`ø` 这两个码位在译文中要么是符号要么不存在，
+    换成同形的另一个不会伤到别的词。原文两种都有（或都没有）时不动。
+    实测：模型会把段首的 ø 顺手套成大写，同一页出现
+    `ø20mm drain hole` 与 `Ø32×2mm round tube` 两种写法。
+    """
+    if not out:
+        return out
+    if "ø" in src and "Ø" not in src:
+        return out.replace("Ø", "ø")
+    if "Ø" in src and "ø" not in src:
+        return out.replace("ø", "Ø")
+    return out
 
 
 def _get_vocab():
@@ -396,7 +463,7 @@ def _outlined_from_image(rgb, zoom, known):
             continue
         if score < MIN_CONF:
             continue
-        text = fix_ocr_spacing(clean_ocr_text(raw_text))
+        text = fix_dia_symbols(fix_ocr_spacing(clean_ocr_text(raw_text)))
         # 没有字母的（尺寸数字、编号、纯符号）不用翻译，报出来只会添乱。
         # 光数字母个数不够：图纸上的细线会被读成 "001 'os 06" 这种，
         # 掺着两三个字母，所以还要看字母占实际字符的比例。
@@ -1214,7 +1281,10 @@ def process_page_images(page, translate_fn, used_rects, report,
             if score < MIN_CONF:
                 continue
 
-            text = fix_ocr_spacing(clean_ocr_text(raw_text))
+            # 直径符号被读成 0 的，在读字这一端就换回来（见 fix_dia_prefix）。
+            # 放在形状补全之前：先补上的话 glyphs 那一层会看到 pos 上已经站着
+            # 0，按「带斜线的零」处理，反而什么都不做。
+            text = fix_dia_symbols(fix_ocr_spacing(clean_ocr_text(raw_text)))
             # 纯数字/编号（零件序号、尺寸数字）不翻译，它们只是指代。
             # 这里按 ocr_lang 判，不再要求「必须含拉丁字母」：中文图纸的识别结果
             # 一个字母都没有，按字母判会把整页中文全当噪声扔掉。
@@ -1339,6 +1409,12 @@ def process_page_images(page, translate_fn, used_rects, report,
                 outs.append(translate_fn(c["text"], c["hint"]))
             except Exception:
                 outs.append("")
+
+    # 直径符号的大小写跟原文走。模型会把段首的 ø 顺手套成大写 Ø
+    # （同一页实测 ø20mm drain hole 与 Ø32×2mm round tube 并存），
+    # 而符号不是普通字母，不该受「句首大写」管。原文小写就压回小写，
+    # 原文大写也留不住 —— 只有原文本来就是大写时才保持，见 _dia_case。
+    outs = [_dia_case(c["text"], o) for c, o in zip(candidates, outs)]
 
     # 字体按译文语种选：中文用系统中文字体，英文用内置拉丁字体
     # （拉丁字形更接近图纸原有标注，嵌入体积也小）
