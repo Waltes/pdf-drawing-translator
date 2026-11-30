@@ -384,7 +384,9 @@ class TestDisplayFit(unittest.TestCase):
         ws = wb.active  # 标签名现在也会翻译，按原名索引会失效
         self.assertEqual(ws["B1"].value, self.LONG_EN.upper())  # 表头按口径全大写
         self.assertTrue(ws["B1"].alignment.wrap_text)
-        self.assertEqual(ws["B1"].alignment.horizontal, "center")  # 其余对齐不动
+        # 2026-12-01 口径：写回译文的格左对齐，未翻译的格一律不碰
+        self.assertEqual(ws["B1"].alignment.horizontal, "left")
+        self.assertIsNone(ws["C1"].alignment.horizontal)
         self.assertGreater(ws.row_dimensions[1].height, 54)
         self.assertEqual(ws.column_dimensions["B"].width, 20)       # 不拉宽列
         self.assertEqual(ws["B2"].value, "=1+1")                    # 公式不碰

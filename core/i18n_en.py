@@ -642,4 +642,15 @@ EN = {
         "Check every translation and unit conversion before use. Machine translation and automatic conversion can be wrong; using them directly for quotes, orders or production may cause loss.",
     "文档模式转出真表格": "Document mode exports a real table",
 
+    # ---------------- 表格译文字体与格式兼容 ----------------
+    "表格译文字体": "Worksheet translation fonts",
+    "只作用于 Excel 译文": "Applies to translated cells only",
+    "译文字体": "Translation font",
+    "中文": "Chinese",
+    "英文": "English",
+    "保留原件字体": "Keep the source font",
+    "支持 Excel / WPS / 腾讯文档导出的 .xlsx":
+        "Supports .xlsx exported from Excel, WPS and Tencent Docs",
+    "表格文件": "Workbook files",
+
 }

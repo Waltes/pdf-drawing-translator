@@ -550,7 +550,7 @@ class DropZone(tk.Canvas):
 
         if self.mode == XLS_SHEET:
             title = T("把 Excel 表格拖到这里")
-            support = T("支持 .xlsx，表格结构与公式保持不变")
+            support = T("支持 Excel / WPS / 腾讯文档导出的 .xlsx")
         else:
             title = T("把 PDF 图纸拖到这里")
             support = T("支持矢量图纸与含位图标注的图纸")
@@ -581,6 +581,9 @@ class SettingsDialog:
         self.cfg = load_config()
         self.llm_cfg = dict(self.cfg.get("llm", {}))
         self.ui_cfg = dict(self.cfg.get("ui", {}))
+        # 译文字体单独一段，不放进 ui：ui 是界面外观，改配色/恢复默认时
+        # 不该把客户选好的输出字体一起冲掉。
+        self.xlsx_font = dict(self.cfg.get("xlsx_font", {}))
 
         self.win = tk.Toplevel(app.win)
         self.win.title(T("设置"))          # 任务栏和 Alt+Tab 靠它识别，不设会是「tk」
@@ -1195,6 +1198,26 @@ class SettingsDialog:
                                font=t.font(t.font_size - 1)).pack(
                     side="left", padx=(0, t.px(14)))
 
+        # ---- 表格译文字体 ----
+        # 只作用于 Excel 页写回译文的格；界面字体、PDF 图纸译文都不受影响。
+        # 候选项是本机已装的全量字体（含 Arial / Calibri 等英文字体），
+        # 打包后在客户机器实时读，不写死字体名。首项空值 = 保留原件字体。
+        section(T("表格译文字体"), T("只作用于 Excel 译文"))
+        fz = line(T("译文字体"))
+        font_items = [("", T("保留原件字体"))] + _font_items(
+            self._output_font_families(), "")
+        self.var_font_zh = tk.StringVar(value=self.xlsx_font.get("zh", ""))
+        self.var_font_en = tk.StringVar(value=self.xlsx_font.get("en", ""))
+        for label, var, attr in ((T("中文"), self.var_font_zh, "sel_font_zh"),
+                                 (T("英文"), self.var_font_en, "sel_font_en")):
+            tk.Label(fz, text=label, bg=CARD_BG, fg=TEXT_FAINT,
+                     font=t.font(t.font_size - 2)).pack(side="left")
+            box = SelectBox(fz, t, items=font_items, value=var.get(),
+                            command=lambda k, v=var: v.set(k), height=30)
+            box.config(width=t.px(150))
+            box.pack(side="left", padx=(t.px(4), t.px(12)))
+            setattr(self, attr, box)
+
         # ---- 预览：颜色 + 字体一次看全 ----
         section(T("预览"), T("选配色和字号时会跟着变"))
         pv = tk.Frame(b, bg=CARD_BG_ALT, highlightthickness=1,
@@ -1377,11 +1400,39 @@ class SettingsDialog:
         self.var_font.set("Microsoft YaHei UI")
         self.var_size.set(10)
         self.var_sound.set("soft")
+        # 译文字体不跟着「恢复默认」一起清：那是输出口径，不是界面外观。
+        # 用户明确改了输出字体，不该因为调了下配色就被重置。
         # 下拉控件自己也要回到默认项，否则显示和实际值对不上
         try:
             self.sel_font.set_value("Microsoft YaHei UI")
         except Exception:
             pass
+
+    def _output_font_families(self):
+        """译文字体候选项：本机已安装的全部可用字体。
+
+        界面字体那个列表只挑中文字体（要挡竖排变体和符号字体），Arial、
+        Calibri、Times New Roman 这些都不在里面。译文字体得能选英文字体，
+        所以这里单独枚举全量系统字体，同样滤掉 @ 竖排与符号字体。
+        打包后在客户机器实时读，不写死字体名。
+        """
+        try:
+            have = set(tkfont.families(self.win))
+        except Exception:
+            return [n for n in FONT_CHOICES if is_usable_font(n)]
+        # 系统字体实测近四百个。全按字母序排，中文用户想选「宋体」得滚到
+        # 最后；这里把中英文常用族名提到队首，其余仍完整列出，用户装过的
+        # 字体一个不少。下拉菜单超屏时 Tk 会自动给滚动箭头。
+        preferred = [n for n in (
+            FONT_CHOICES + ["Arial", "Calibri", "Times New Roman", "Consolas",
+                            "SimSun", "宋体", "SimHei", "黑体", "KaiTi", "楷体",
+                            "DengXian", "等线"])
+            if n in have and is_usable_font(n)]
+        seen = set(preferred)
+        rest = sorted(n for n in have
+                      if is_usable_font(n) and not n.startswith("@")
+                      and n not in seen)
+        return preferred + rest or [n for n in FONT_CHOICES if is_usable_font(n)]
 
     def _font_families(self):
         """
@@ -1457,6 +1508,14 @@ class SettingsDialog:
         cfg = load_config()
         cfg["llm"] = self.llm_cfg
         cfg["ui"] = self.ui_cfg
+        # 控件不存在时保留已存的值，别在切页/重建的瞬间覆盖成空
+        xf = dict(self.xlsx_font)
+        if getattr(self, "var_font_zh", None) is not None:
+            xf["zh"] = self.var_font_zh.get()
+        if getattr(self, "var_font_en", None) is not None:
+            xf["en"] = self.var_font_en.get()
+        cfg["xlsx_font"] = xf
+        self.xlsx_font = xf
         # Word 自动导出开关。只在开关控件存在时才写回去 ——
         # 通用版没有这个控件，写一个 None 进去会让下次读取抛异常
         if getattr(self, "var_word_auto", None) is not None:
@@ -2355,7 +2414,7 @@ class App(ExcelSheetMixin, GlassWindow):
         if self.sheet == XLS_SHEET:
             picked = filedialog.askopenfilenames(
                 title=T("选择 Excel 表格"),
-                filetypes=[(T("Excel 文件"), "*.xlsx")])
+                filetypes=[(T("表格文件"), "*.xlsx")])
         else:
             picked = filedialog.askopenfilenames(title=T("选择 PDF 图纸"),
                                                  filetypes=[(T("PDF 文件"), "*.pdf")])

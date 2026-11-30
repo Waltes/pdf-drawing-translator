@@ -54,6 +54,10 @@ block marked inch will order 38.10 inches, which is twenty-five times the materi
   Chinese-to-English output the headers stay in capitals while body cells use normal
   sentence casing; acronyms, units and part codes keep their original writing.
   PDF drawing output is not affected by these worksheet-only rules.
+  Translated cells are left-aligned, wrapped and given enough row height; untranslated
+  cells keep their original alignment and font. Settings offers separate Chinese /
+  English output font drop-downs, populated from the fonts installed on that machine.
+  `.xlsx` files exported by Excel, WPS and Tencent Docs are accepted.
 - Interface available in Chinese and English, switchable at runtime.
 - Three translation channels: local glossary, AI endpoint, free machine translation.
 - Can run entirely offline when pointed at a local model (ollama, LM Studio, vLLM).

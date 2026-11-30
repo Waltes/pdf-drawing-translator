@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import zipfile
+from copy import copy
 from dataclasses import dataclass, field
 
 from openpyxl import load_workbook
@@ -111,7 +112,7 @@ def inspect_package(path):
         return info
     # 第一版只收 .xlsx：.xlsm 带宏、.xls 是老二进制格式，openpyxl 都不处理。
     if info["ext"] != ".xlsx":
-        info["reject"].append("当前版本只处理 .xlsx 文件（.xls / .xlsm 暂不支持）")
+        info["reject"].append("只处理 .xlsx 文件；.xls / .xlsm 请先另存为 .xlsx")
         return info
     try:
         zf = zipfile.ZipFile(path)
@@ -224,15 +225,28 @@ def _row(sheet_title, cell, result, reason="", note="", display="", original=Non
     }
 
 
-def _wider(new_text, old_text):
-    """
-    写回后的文字是否比原件更宽。
+def _apply_output_style(cell, font_name, align_left):
+    """给写回译文的格设字体与左对齐，只动这两项。
 
-    只处理「译文变长」造成的显示不全。原件本来就长的规格串（例如
-    "1360mm L x 1130mm W x 660mm x 70mm" 挤在窄列里）不是翻译造成的，
-    把它们也开换行、抬行高，反而会把整张表的版式无谓改一遍。
+    字体必须 copy 原 Font 再改 name：直接新建一个 Font 会把粗体、字号、
+    颜色、下划线一起抹掉，客户拿红字标的关键规格就没了。
+    一个格只能挂一个字体，中英混排按方向二选一，做不到同格分段字体
+    （格内富文本局部格式 openpyxl 另存会丢，实测见保真报告第四节）。
+
+    shrinkToFit 与自动换行互斥：Excel 会优先缩小字号而不换行，长译文
+    仍会被裁，所以这里一并清掉。未翻译的格不进这个函数，原件对齐
+    （尤其金额列右对齐）保持原样。
     """
-    return fit.display_width(new_text) > fit.display_width(old_text)
+    if font_name:
+        f = copy(cell.font)
+        f.name = font_name
+        cell.font = f
+    if align_left:
+        a = copy(cell.alignment)
+        a.horizontal = "left"
+        if a.shrink_to_fit:
+            a.shrink_to_fit = False
+        cell.alignment = a
 
 
 def _convert_skipped(ws, cell, verdict, report):
@@ -272,7 +286,9 @@ def _convert_skipped(ws, cell, verdict, report):
                original=before, unit_kind=res.kind,
                unit_before=before, unit_after=res.text)
     report.rows.append(row)
-    return row, (res.text if _wider(res.text, before) else None)
+    # 只要值被改写过就登记进写回列表：2026-12-01 口径要求「一个格子内
+    # 显示完整」，不再要求换算后的文字比原件更宽。放不放得下由 fit 判断。
+    return row, res.text
 
 
 def _rejection_message(reasons):
@@ -391,7 +407,8 @@ def _rewrite_sheet_refs(wb, renames):
 
 def translate_workbook(source, *, out_path=None, report_path=None, translator=None,
                        direction=guard.EN2ZH, config=None, allow_unverified=False,
-                       fit_display=True):
+                       fit_display=True, font_zh=None, font_en=None,
+                       align_left=True):
     """
     翻译一个 xlsx，返回 Report。
 
@@ -404,6 +421,9 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
         config            传给内核的完整配置；None 时读内核的 load_config()
         allow_unverified  命中未验证部件时是否仍继续（默认否，不许静默丢东西）
         fit_display       译文放不下时自动换行并加高行，保证显示完整（默认开）
+        font_zh / font_en 译文字体族名；留空表示保留原件字体。按方向二选一：
+                          en2zh 用 font_zh，zh2en 用 font_en
+        align_left        写回译文的格默认左对齐（默认开）
 
     流程：预检 → 加载 → 判定收集 → 批量翻译并写回 → 显示完整处理 → 保存 + 出清单。
     公式、批注、图片等一个都不主动改，靠 openpyxl 另存原样带过去；
@@ -459,7 +479,7 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
     #    S3 那种上百万条行维度的表，把空白格全写进 CSV 会刷屏。
     #    不送翻的格仍要在本地过一遍单位换算（见 _convert_skipped）。
     candidates = []
-    touched = []          # 内容被写回过的格，保存前统一做「显示完整」处理
+    touched = []          # 内容被写回过的格，保存前统一做字体/对齐/显示完整处理
     formula_count = 0
     for ws in wb.worksheets:
         for cell in ws._cells.values():
@@ -528,8 +548,7 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
                     note, original=original, unit_kind=unit_res.kind,
                     unit_before=original, unit_after=unit_res.text)
                 report.rows.append(row)
-                if _wider(unit_res.text, original):
-                    touched.append((ws, cell, unit_res.text, row))
+                touched.append((ws, cell, unit_res.text, row))
                 continue
 
             # 「结果返回本地进行制作」：不管这条是本地译的还是云端译的，
@@ -549,21 +568,34 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
                        unit_kind=unit_res.kind,
                        unit_before=translated, unit_after=final)
             report.rows.append(row)
-            if _wider(final, original):
-                touched.append((ws, cell, final, row))
+            touched.append((ws, cell, final, row))
 
-    # 6. 显示完整处理。2026-11-29 口径：中文翻成长英文，列宽不够又没开
-    #    自动换行时，文字左右都会被裁。放不下的格由 fit 开自动换行并按
-    #    折行数给足行高，不改内容、不插硬换行、不拉宽列（改动整列代价更大）。
-    #    按工作表分组一次算完，再把做了什么回填到清单「显示处理」列。
+    # 6. 译文格版式。2026-12-01 口径：写回过的格统一设译文字体、左对齐；
+    #    放不下的格开自动换行并按折行数给足行高。不改内容、不插硬换行、
+    #    不拉宽列（改动整列代价更大），未翻译的格一律不碰。
+    #    不再要求「译文比原件宽」：只要译文放不下就得换行，原件本来就显示
+    #    不全、译文又短的格，只要写回过也一起修好。
+    #    字体族换了之后，按默认字体估的列宽误差会放大，给 fit 一个更保守
+    #    的系数，宁可多给一行行高也不能把字裁掉。
+    font_name = font_en if direction == guard.ZH2EN else font_zh
+    width_factor = fit.FONT_WIDTH_SAFETY if font_name else 1.0
     if touched:
+        # 循环变量不能叫 _row：那会把模块级的 _row() 函数在整个
+        # translate_workbook 作用域里变成未绑定的局部变量，前面写清单时
+        # 的 row = _row(...) 会直接抛 UnboundLocalError。
+        # fit_display=False 是「保持原件版式」的总开关，字体和左对齐也一并不动，
+        # 否则 --no-fit 只关了换行、却仍把整表对齐改了，跟开关语义对不上。
+        if fit_display:
+            for _ws, cell, _text, _rec in touched:
+                _apply_output_style(cell, font_name, align_left)
         by_sheet = {}
         for ws, cell, text, row in touched:
             by_sheet.setdefault(ws, []).append((cell, text, row))
         adjusted = 0
         for ws, group in by_sheet.items():
             actions = fit.apply(ws, [(c, t) for c, t, _r in group],
-                                enabled=fit_display)
+                                enabled=fit_display,
+                                width_factor=width_factor)
             for cell, _text, row in group:
                 action = actions.get(cell.coordinate)
                 if action:
@@ -650,12 +682,15 @@ def main(argv=None):
                         help="文件含未验证对象时仍继续处理（不保证原样保留）")
     parser.add_argument("--no-fit", action="store_true",
                         help="译文放不下时不调整换行与行高，保持原件版式")
+    parser.add_argument("--font-zh", help="译文中文的字体族名，留空保留原件字体")
+    parser.add_argument("--font-en", help="译文英文的字体族名，留空保留原件字体")
     args = parser.parse_args(argv)
 
     try:
         result = translate_workbook(
             args.file, out_path=args.out, direction=args.direction,
-            allow_unverified=args.force, fit_display=not args.no_fit)
+            allow_unverified=args.force, fit_display=not args.no_fit,
+            font_zh=args.font_zh, font_en=args.font_en)
     except RejectedFile as exc:
         print(str(exc))
         return 2

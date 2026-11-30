@@ -42,6 +42,12 @@ LINE_PADDING = 4.0
 # Excel 行高上限 409.5 磅，超长文本要截到合法值，不能写出打不开的文件。
 MAX_ROW_HEIGHT = 409.0
 
+# 用户改了译文字体后，列宽估算要再收紧一档。列宽单位基于默认字体里数字 0
+# 的宽度，等线、Arial Narrow、思源黑体的字宽差别很大；本机没有 Excel 渲染
+# 环境可实测，也没有可靠的字体度量库，所以统一按 0.88 折算——宁可多给
+# 一行行高，也不能让换了字体的长译文被裁掉。
+FONT_WIDTH_SAFETY = 0.88
+
 # 清单里给最终用户看的两种说明，不出现内部字段名。
 ACTION_DONE = "已自动换行并加高行"
 ACTION_RISK = "译文较长，请打开 Excel 确认这一格显示完整"
@@ -88,27 +94,29 @@ def available_width(ws, cell, merged=None):
     return _column_width(ws, cell.column)
 
 
-def usable_width(width, font_pt=DEFAULT_FONT_PT, margin=FIT_MARGIN):
+def usable_width(width, font_pt=DEFAULT_FONT_PT, margin=FIT_MARGIN,
+                 width_factor=1.0):
     """
     一行真正能放下的显示单位数。
 
     列宽是「默认 11 磅字体下数字 0 的个数」，字号越大能放的越少，
     所以按 11 / 实际字号 缩放。margin 用来留边距与折行误差。
+    width_factor 是译文字体变化后的额外收紧系数，见 FONT_WIDTH_SAFETY。
     """
     scale = DEFAULT_FONT_PT / max(float(font_pt or DEFAULT_FONT_PT), 1.0)
-    return max(1.0, width * margin * scale)
+    return max(1.0, width * margin * scale * width_factor)
 
 
-def needs_wrap(text, width, font_pt=DEFAULT_FONT_PT):
+def needs_wrap(text, width, font_pt=DEFAULT_FONT_PT, width_factor=1.0):
     """文字宽度超过可用宽度 = 放不下 = 需要处理。"""
     return bool(str(text).strip()) and display_width(text) > usable_width(
-        width, font_pt, FIT_MARGIN)
+        width, font_pt, FIT_MARGIN, width_factor)
 
 
-def lines_needed(text, width, font_pt=DEFAULT_FONT_PT):
+def lines_needed(text, width, font_pt=DEFAULT_FONT_PT, width_factor=1.0):
     """按可用宽度估算折行数，至少 1 行；这里用更保守的余量。"""
     return max(1, math.ceil(display_width(text) / usable_width(
-        width, font_pt, LINE_MARGIN)))
+        width, font_pt, LINE_MARGIN, width_factor)))
 
 
 def _font_pt(cell):
@@ -119,12 +127,13 @@ def _font_pt(cell):
         return DEFAULT_FONT_PT
 
 
-def apply(ws, targets, *, enabled=True):
+def apply(ws, targets, *, enabled=True, width_factor=1.0):
     """
     处理一张表里写回过的格，返回 {单元格坐标: 清单说明}。
 
     targets 是 [(cell, 写回后的文本), ...] —— 用写回后的文本算，才是客户
     真正会看到的宽度。enabled=False 时一个字节的格式都不改，只返回风险提示。
+    width_factor 由调用方在译文字体变化时传入，收紧可用宽度估算。
 
     同一行有多个格放不下时，取所需行高的最大值，一次设好，避免后一个
     覆盖前一个。原行高固定时不降低它（版式不塌），只往上抬。
@@ -140,7 +149,7 @@ def apply(ws, targets, *, enabled=True):
             continue
         width = available_width(ws, cell, merged)
         font_pt = _font_pt(cell)
-        if not needs_wrap(text, width, font_pt):
+        if not needs_wrap(text, width, font_pt, width_factor):
             continue
 
         if not enabled:
@@ -148,11 +157,13 @@ def apply(ws, targets, *, enabled=True):
             continue
 
         # 只改 wrap_text，水平/垂直对齐、缩进、旋转等原样保留。
+        # 译文格的字体与左对齐由 engine._apply_output_style 统一设置，
+        # 这里不重复改，免得两处写同一份 alignment 互相覆盖。
         alignment = copy(cell.alignment)
         alignment.wrap_text = True
         cell.alignment = alignment
 
-        lines = lines_needed(text, width, font_pt)
+        lines = lines_needed(text, width, font_pt, width_factor)
         needed = lines * font_pt * LINE_FACTOR + LINE_PADDING
         row = cell.row
         needed_by_row[row] = max(needed_by_row.get(row, 0.0), needed)

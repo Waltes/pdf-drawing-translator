@@ -19,7 +19,7 @@ import traceback
 
 from core import i18n
 from core.i18n import T
-from core.translate import UNIT_METRIC
+from core.translate import UNIT_METRIC, load_config
 from xcore import engine, guard
 
 # 页签 key。用 "pdf" / "xlsx"，和文件后缀、日志缓存的键保持一致。
@@ -213,17 +213,29 @@ class ExcelSheetMixin:
         note = self._sheet_direction_note(direction)
         if note:
             self._say(note, "dim")
+        # 字体配置和语言一样在主线程读好快照再交给后台线程：Tk 控件不是
+        # 线程安全的，后台读盘还可能和用户刚点「保存」撞上，拿到半截配置。
+        try:
+            xf = dict(load_config().get("xlsx_font") or {})
+        except Exception:
+            xf = {}
         threading.Thread(target=self._xlsx_worker,
-                         args=(list(self.files), direction, src, dst),
+                         args=(list(self.files), direction, src, dst, xf),
                          daemon=True).start()
 
-    def _xlsx_worker(self, batch, direction, src=None, dst=None):
+    def _xlsx_worker(self, batch, direction, src=None, dst=None, fonts=None):
         """后台逐份翻译。所有界面动作都走 msg_q 回主线程，Tk 不是线程安全的。
 
-        src / dst 是主线程读好的语言快照；留空时回退读下拉，供离线测试直调。
+        src / dst / fonts 是主线程读好的快照；留空时回退读配置或下拉，
+        供离线测试直调。
         """
         total, ok = len(batch), 0
         last_dir, last_csv = "", ""
+        if fonts is None:
+            try:
+                fonts = dict(load_config().get("xlsx_font") or {})
+            except Exception:
+                fonts = {}
         try:
             # 方向、单位与主窗口共用同一个 Translator 实例：术语表、缓存、
             # 用量都挂在这一份上，不另建第二个，免得两处各记一笔账。
@@ -252,7 +264,9 @@ class ExcelSheetMixin:
                             rep = engine.translate_workbook(
                                 path, out_path=out, report_path=report,
                                 translator=self.translator, direction=direction,
-                                allow_unverified=allow, fit_display=True)
+                                allow_unverified=allow, fit_display=True,
+                                font_zh=fonts.get("zh") or None,
+                                font_en=fonts.get("en") or None)
                             break
                         except engine.RejectedFile as exc:
                             # 预检命中未验证部件：先问用户要不要继续，不静默丢东西。
