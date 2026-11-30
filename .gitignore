@@ -130,3 +130,5 @@ _probe_cache_*.json
 
 # OCR 字号探针的译文缓存（_probe_ocr_sizes.py）
 _ocr_cache_*.json
+_ovf/
+_ovf_*.log

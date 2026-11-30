@@ -132,6 +132,20 @@ INK_BODY_GAIN = 1.10
 # 走向角超过这个度数才做「框 + 角反解」。低于它反解≈框高，会把留白算进字高。
 INK_GEO_MIN_ANGLE = 3.0
 
+# 斜排文字的图框护栏（见 _plan_slant 末段）。
+# 斜排只沿「文字走向」量界限，垂直方向按 ±0.42 字高取样 —— 取样带够不到
+# 字身上缘，方向一斜，字尾就顶到框线上去了。实测 28.5° 那条
+# 「032×2mm round tube」写完墨迹顶端离框线只剩 0.3pt（框线本身占 0.7~2.7pt），
+# 屏幕上就是压着框线，客户叫它「出格」。所以最后要按字身的真实上下缘再判一次。
+SLANT_EDGE_PAD = 2.0    # 墨迹离图框线（含线宽）至少留这么多 pt
+# 字身高度要**逐字**取：一律按上伸部算会把字尾多估两三个点。斜排的结尾
+# 常常是 x-height 的小写字母（「032×2mm round tube」的最后一个字是 e），
+# 按大写高度 0.72 em 算，字号会白缩一成（实测 12.46 → 11.27，实际只需要 12.0）。
+SLANT_ASC_EM = 0.72     # 上伸部：大写、数字、b/d/f/h/k/l
+SLANT_X_EM = 0.53       # 其余小写（a/c/e/m/n/o/r/s/u/v/w/x/z 等）
+SLANT_DESC_EM = 0.22    # 基线以下（g/p/q/y 的下伸部）
+_SLANT_TALL = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZbdfhklt")
+
 _ocr_engine = None
 _font_cjk = None
 
@@ -2779,9 +2793,74 @@ def _plan_slant(c, out, font, fill, space, untranslated):
 
     # 落点：在「原字 + 两端借到的空白」这一段里居中，方向仍是原走向。
     # start = 这一段的中点沿 -u 退回半个文字长度。
-    mid_d = (dn - up) / 2.0
-    sx = cxm + ux * mid_d - ux * need / 2.0
-    sy = cym + uy * mid_d - uy * need / 2.0
+    def _at(sz):
+        """给定字号，算出这条要写多长、从哪儿起笔（在借到的这一段里居中）。"""
+        nd = font.text_length(out, fontsize=sz)
+        mid_d = (dn - up) / 2.0
+        return (nd, cxm + ux * mid_d - ux * nd / 2.0,
+                cym + uy * mid_d - uy * nd / 2.0)
+
+    def _pen(sz):
+        """按 sz 写出来，字身墨迹的四个极值点 —— 判越界用。
+
+        逐字算：同样的基线，结尾的 e 只到 x-height，中间的 d 要到上伸部，
+        谁更高得看它在斜线上的位置。一律用上伸部高度会把字号白缩一成。
+        前缀长度用 text_length 逐字累加，和排版时的字距一致。
+        """
+        nd, x, y = _at(sz)
+        pts = []
+        for i, ch in enumerate(out):
+            a = font.text_length(out[:i], fontsize=sz)
+            b = a + font.text_length(ch, fontsize=sz)
+            tall = (SLANT_ASC_EM if ch in _SLANT_TALL else SLANT_X_EM) * sz
+            deep = SLANT_DESC_EM * sz
+            for t in (a, b):
+                bx, by = x + ux * t, y + uy * t
+                pts.append((bx - vx * tall, by - vy * tall))   # 字身上沿
+                pts.append((bx + vx * deep, by + vy * deep))   # 下伸部
+        if not pts:                     # 空串：退回按一个字高估
+            pts = [(x - vx * SLANT_ASC_EM * sz, y - vy * SLANT_ASC_EM * sz)]
+        return pts
+
+    need, sx, sy = _at(size)
+
+    # 图框护栏：沿走向量界限时，垂直方向只按 ±0.42 字高取样，够不到字身上缘；
+    # 方向一斜，字尾就顶到框线上去（实测墨迹顶端离框线只剩 0.3pt）。
+    # 这里按字身真实上下缘再判一次，越界就把字号缩到刚好不越界为止 ——
+    # 斜排能动的仍然只有字号，不挪位、不换方向。
+    frame = getattr(space, "frame", None) if space is not None else None
+    if frame is not None and not frame.is_empty:
+        safe = pymupdf.Rect(frame.x0 + SLANT_EDGE_PAD,
+                            frame.y0 + SLANT_EDGE_PAD,
+                            frame.x1 - SLANT_EDGE_PAD,
+                            frame.y1 - SLANT_EDGE_PAD)
+
+        def _inside(sz):
+            for x, y in _pen(sz):
+                if not (safe.x0 - 0.01 <= x <= safe.x1 + 0.01
+                        and safe.y0 - 0.01 <= y <= safe.y1 + 0.01):
+                    return False
+            return True
+
+        if not _inside(size):
+            lo, hi = typography.MIN_SIZE, size
+            if not _inside(lo):
+                # 缩到硬下限仍然压框，就只能留原文 —— 与竖排、横排的兜底一致
+                if untranslated is not None:
+                    untranslated.append(("图片内文字", c["text"]))
+                return None
+            for _ in range(14):        # 二分：字号越小越容易装下，单调成立
+                mid = (lo + hi) / 2.0
+                if _inside(mid):
+                    lo = mid
+                else:
+                    hi = mid
+            size = lo
+            need, sx, sy = _at(size)
+            if os.environ.get("PT_DEBUG_V"):
+                import sys as _s2
+                print("[slant框] %.1f° 缩到 %.2fpt 才不进框线（原 %.2f）"
+                      % (ang, size, hi), file=_s2.stderr)
 
     # 擦除区域用旋转四边形：轴对齐外接框会把斜框外的图形一起涂掉。
     # 外扩 0.6 是为了盖住笔画的抗锯齿边，竖排那边也是这个量级。
