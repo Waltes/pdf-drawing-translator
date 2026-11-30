@@ -132,6 +132,25 @@ INK_BODY_GAIN = 1.10
 # 走向角超过这个度数才做「框 + 角反解」。低于它反解≈框高，会把留白算进字高。
 INK_GEO_MIN_ANGLE = 3.0
 
+# 框外紧贴的小标点，要并进遮盖范围（见 _ink_tail）。
+# 3.05 米护栏第 2 页实测：`热镀锌材料喷塑黑色。` 的句号在 OCR 框右边界外
+# 1.0pt —— 它没有出现在 26 条识别结果里，所以没有任何一条会去涂它；墨迹又
+# 落在框外，_measure_ink_h 也量不到。原句号就留在页面上，正好压在新写的译文
+# 底下，客户看到的是「GALV 下面有个符号」（1.1.4 到现在每一版都有）。
+# 三个上限都设得偏紧：宁可留一个残点，也不能顺着剖线一路涂过去。
+INK_TAIL_GAP = 5.0      # 标点与字之间允许的最大空隙（pt）。实测该句号离字 3.5pt
+INK_TAIL_MAX = 0.32     # 尾巴宽度上限（× 字高）。句号约 0.25 字高，留点余量
+INK_TAIL_REACH = 9.0    # 最多往框外探这么远（pt）
+# 只对「近水平」的条目探尾（度）。斜排的轴对齐框左右边不是字尾，在那儿探
+# 只会吃到引线：实测那条 28.5° 的 `ø32*2mm圆管` 两侧各被拉宽 18pt。
+INK_TAIL_ANGLE = 8.0
+# 标点上下这个距离内不该再有墨。有线接着走 = 引线/剖线的头，不能并。
+INK_TAIL_LEAD = 3.0
+# 尾巴自己的高度上限（× 字身高度）。和字身一样高的是竖线或邻字，不是标点。
+# 判「同一行」不能反过来要求尾巴有足够高度：句号只有字高的四分之一，
+# 那样写会把它自己判出去（第一版就是这么错过的）。
+INK_TAIL_TALL = 0.85
+
 # 斜排文字的图框护栏（见 _plan_slant 末段）。
 # 斜排只沿「文字走向」量界限，垂直方向按 ±0.42 字高取样 —— 取样带够不到
 # 字身上缘，方向一斜，字尾就顶到框线上去了。实测 28.5° 那条
@@ -1614,6 +1633,88 @@ def _geo_body_h(rect, angle):
     return h if h > 0 else 0.0
 
 
+def _ink_tail(rgb, clip, zoom, ink_box, ink_h, band, edge):
+    """
+    把紧贴框边的小墨块（行末标点）并进遮盖范围。
+
+    为什么需要这一步（2026-11-30 客户截图「GALV 下面有个符号」）：
+    `热镀锌材料喷塑黑色。` 的句号在 OCR 框右边界外 1.0pt。它没被识别成一条
+    （26 条结果里没有它），所以没有任何一条会去涂它；墨迹又在框外，
+    _measure_ink_h 也量不到。原句号就留在页上，正压在新写译文的下方。
+
+    判据三条，缺一条都不认：
+      · 与字身纵向重叠 ≥ INK_TAIL_ROW 倍字高 —— 同一行；
+      · 与字的间隙 ≤ INK_TAIL_GAP —— 紧贴着，不是另一处标注；
+      · 自身宽度 ≤ INK_TAIL_MAX 倍字高 —— 是个标点，不是邻字、更不是剖线。
+    一旦探到宽度超限就整段放弃：宁可漏一个点，也不能顺着线涂到天边。
+
+    band: (行带起点 y、行带终点 y) 像素坐标，即框内墨迹的上下沿
+    edge: (x0, x1) 像素坐标，框内墨迹的左右沿
+    """
+    np = _numpy()
+    band0, band1 = band
+    e0, e1 = edge
+    out = pymupdf.Rect(ink_box)
+    if INK_TAIL_REACH <= 0:
+        # 显式关掉（离线对照用：把探尾关掉看基线长什么样）
+        return out
+    h = max(float(ink_h), 1.0)
+    gap_px = max(int(round(INK_TAIL_GAP * zoom)), 1)
+    max_px = max(int(round(INK_TAIL_MAX * h * zoom)), 2)
+    reach_px = max(int(round(INK_TAIL_REACH * zoom)), max_px)
+    height = band1 - band0 + 1
+    width = rgb.shape[1]
+
+    for side in (1, -1):
+        # 从墨迹外沿的**下一列**开始：e1/e0 本身是字自己的最后一列，
+        # 从它算起会把字的宽度算进尾巴，句号还没探到就先超宽放弃了。
+        col = e1 + 1 if side > 0 else e0 - 1
+        limit = min(col + reach_px, width) if side > 0 else max(col - reach_px, -1)
+        first = None
+        last = None
+        gap = 0
+        while (col < limit) if side > 0 else (col > limit):
+            strip = rgb[band0:band1 + 1, col]
+            if (strip.min(axis=1) < 180).any():
+                if first is None:
+                    first = col
+                last = col
+                gap = 0
+                # 越探越宽 —— 是横线或邻字，不是标点。整段作废。
+                if abs(last - first) + 1 > max_px:
+                    first = last = None
+                    break
+            else:
+                gap += 1
+                if gap > gap_px:
+                    break
+            col += side
+        if first is None or last is None:
+            continue
+        # 纵向：标点可以矮，但不能和字身一样高 —— 一样高的东西是竖线或邻字。
+        seg = rgb[band0:band1 + 1, min(first, last):max(first, last) + 1]
+        rr = np.where((seg.min(axis=2) < 180).any(axis=1))[0]
+        if not len(rr):
+            continue
+        if (rr[-1] - rr[0] + 1) >= height * INK_TAIL_TALL:
+            continue
+        # 标点是孤立的一小团：上下都不该有笔画继续往外走。有线延伸，说明探到的
+        # 是引线或剖线的头 —— 涂下去就是一个缺口（实测「黄色部分」左边那条
+        # 引线的横头就被当成句号并了进来）。
+        m = max(int(round(INK_TAIL_LEAD * zoom)), 1)
+        c0, c1 = min(first, last), max(first, last) + 1
+        up = rgb[max(band0 - m, 0):band0, c0:c1]
+        dn = rgb[band1 + 1:min(band1 + 1 + m, rgb.shape[0]), c0:c1]
+        if (up.size and (up.min(axis=2) < 180).any()) or \
+                (dn.size and (dn.min(axis=2) < 180).any()):
+            continue
+        if side > 0:
+            out.x1 = max(out.x1, clip.x0 + (max(first, last) + 1) / zoom)
+        else:
+            out.x0 = min(out.x0, clip.x0 + min(first, last) / zoom)
+    return out
+
+
 def _measure_ink_h(rgb, clip, box, zoom):
     """
     量一个 OCR 框里实际笔迹的高度（点数）。
@@ -1650,8 +1751,13 @@ def _measure_ink_h(rgb, clip, box, zoom):
                     clip.y0 + (y0 + rows[0]) / zoom,
                     clip.x0 + (x0 + cols[-1] + 1) / zoom,
                     clip.y0 + (y0 + rows[-1] + 1) / zoom)
+                # 探尾要用的行带与左右沿，先记下来 —— 到底探不探得等角度算出来：
+                # 斜排的轴对齐框左右边根本不是「字尾」，在那儿探只会探到引线。
+                band = (y0 + rows[0], y0 + rows[-1])
+                edge = (x0 + cols[0], x0 + cols[-1])
     except Exception:
         ink_box = None
+        band = edge = None
     # 两路「字身高度」测量取大者。两者都可能被污染：投影会被笔画分布带偏，
     # 反解会被框四角被削带偏，但污染的方向不同 —— 取大者比单用一路稳。
     #
@@ -1665,6 +1771,12 @@ def _measure_ink_h(rgb, clip, box, zoom):
             if geo > 0:
                 cand.append(geo)
         ink_h = max(cand)
+    # 行末标点常被 OCR 漏在框外：既不认成一条（没人涂），墨迹又不在框内
+    # （量不到），原标点就留在页上跟译文叠着（客户看到的「GALV 下面有个符号」）。
+    # 只对近水平的条目探：斜排框的左右边不是字尾，探出去会吃到引线 ——
+    # 实测那条 28.5° 的 `ø32*2mm圆管` 两侧各被拉宽 18pt。
+    if ink_box is not None and band is not None and abs(ang) <= INK_TAIL_ANGLE:
+        ink_box = _ink_tail(rgb, clip, zoom, ink_box, ink_h, band, edge)
     return ink_h, ink_box
 
 
@@ -1790,8 +1902,12 @@ def _fill_rect(r, ink=None):
     """
     if ink is not None:
         try:
+            # 墨迹框允许小幅超出 OCR 框：行末标点常被漏在框外，_ink_tail 会把
+            # 它并进来（最远 INK_TAIL_REACH）。超出更多的说明量错了，仍退回外扩。
+            slack = INK_TAIL_REACH
             ok = (ink.width >= r.width * 0.5 and ink.height >= r.height * 0.35
-                  and r.contains(ink))
+                  and ink.x0 >= r.x0 - slack and ink.y0 >= r.y0 - slack
+                  and ink.x1 <= r.x1 + slack and ink.y1 <= r.y1 + slack)
             if ok:
                 pad = 1.2
                 return pymupdf.Rect(ink.x0 - pad, ink.y0 - pad,
