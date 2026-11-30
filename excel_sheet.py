@@ -19,7 +19,7 @@ import traceback
 
 from core import i18n
 from core.i18n import T
-from core.translate import UNIT_METRIC, load_config
+from core.translate import UNIT_METRIC
 from xcore import engine, guard
 
 # 页签 key。用 "pdf" / "xlsx"，和文件后缀、日志缓存的键保持一致。
@@ -213,29 +213,19 @@ class ExcelSheetMixin:
         note = self._sheet_direction_note(direction)
         if note:
             self._say(note, "dim")
-        # 字体配置和语言一样在主线程读好快照再交给后台线程：Tk 控件不是
-        # 线程安全的，后台读盘还可能和用户刚点「保存」撞上，拿到半截配置。
-        try:
-            xf = dict(load_config().get("xlsx_font") or {})
-        except Exception:
-            xf = {}
+        # 译文字体固定（中文宋体 / 英文 Arial，见 xcore/engine.py），不读配置、
+        # 没有主线程快照这一层；只有语言下拉的值需要快照。
         threading.Thread(target=self._xlsx_worker,
-                         args=(list(self.files), direction, src, dst, xf),
+                         args=(list(self.files), direction, src, dst),
                          daemon=True).start()
 
-    def _xlsx_worker(self, batch, direction, src=None, dst=None, fonts=None):
+    def _xlsx_worker(self, batch, direction, src=None, dst=None):
         """后台逐份翻译。所有界面动作都走 msg_q 回主线程，Tk 不是线程安全的。
 
-        src / dst / fonts 是主线程读好的快照；留空时回退读配置或下拉，
-        供离线测试直调。
+        src / dst 是主线程读好的快照；留空时回退读下拉，供离线测试直调。
         """
         total, ok = len(batch), 0
         last_dir, last_csv = "", ""
-        if fonts is None:
-            try:
-                fonts = dict(load_config().get("xlsx_font") or {})
-            except Exception:
-                fonts = {}
         try:
             # 方向、单位与主窗口共用同一个 Translator 实例：术语表、缓存、
             # 用量都挂在这一份上，不另建第二个，免得两处各记一笔账。
@@ -265,8 +255,10 @@ class ExcelSheetMixin:
                                 path, out_path=out, report_path=report,
                                 translator=self.translator, direction=direction,
                                 allow_unverified=allow, fit_display=True,
-                                font_zh=fonts.get("zh") or None,
-                                font_en=fonts.get("en") or None)
+                                # 固定译文字体只作用于表格译文格，PDF 图纸
+                                # 译文和界面字体都不走这条路径。
+                                font_zh=engine.DEFAULT_FONT_ZH,
+                                font_en=engine.DEFAULT_FONT_EN)
                             break
                         except engine.RejectedFile as exc:
                             # 预检命中未验证部件：先问用户要不要继续，不静默丢东西。

@@ -2,10 +2,11 @@
 译文字体 / 左对齐 / 显示完整（2026-12-01 口径）回归测试。
 
 离线：不联网、不启动界面，用假翻译器直接跑引擎。
-覆盖三条硬约束：
-1. 字体只改 name，粗体、字号、颜色必须保住；
-2. 左对齐只作用于写回过的译文格，数字、公式等未翻译格一律不碰；
-3. 放宽「必须比原件宽」的前置过滤后，译文更窄但同样放不下的格也要换行。
+覆盖四条硬约束：
+1. 译文固定字体：中文宋体、英文 Arial，不传参数就生效；
+2. 字体只改 name，粗体、字号、颜色必须保住；显式传 None 才保留原件字体；
+3. 左对齐只作用于写回过的译文格，数字、公式等未翻译格一律不碰；
+4. 放宽「必须比原件宽」的前置过滤后，译文更窄但同样放不下的格也要换行。
 """
 
 import os
@@ -58,6 +59,23 @@ class OutputStyleTest(unittest.TestCase):
         wb.save(self.src)
         wb.close()
 
+    def test_default_fonts_are_fixed(self):
+        """2026-12-01 新口径：不传字体参数时，中文译文宋体、英文译文 Arial。"""
+        self.assertEqual("宋体", engine.DEFAULT_FONT_ZH)
+        self.assertEqual("Arial", engine.DEFAULT_FONT_EN)
+
+        self._make(text="Description")
+        rep = self._run(direction=guard.EN2ZH)
+        ws = load_workbook(rep.output).active
+        self.assertEqual("宋体", ws["A1"].font.name)
+        # 未翻译的数字格一个字节都不碰
+        self.assertNotEqual("宋体", ws["B1"].font.name)
+
+        self._make(text="名称")
+        rep = self._run(direction=guard.ZH2EN)
+        ws = load_workbook(rep.output).active
+        self.assertEqual("Arial", ws["A1"].font.name)
+
     def test_zh2en_uses_english_font_and_keeps_other_font_attrs(self):
         """中文→英文用 font_en；粗体、字号、红色必须原样保留。"""
         original = Font(name="宋体", bold=True, sz=14, color="FFFF0000")
@@ -80,13 +98,22 @@ class OutputStyleTest(unittest.TestCase):
         ws = load_workbook(rep.output).active
         self.assertEqual("微软雅黑", ws["A1"].font.name)
 
-    def test_no_font_keeps_original_family(self):
-        """两个字体都留空 = 保留原件字体，一个字节都不改。"""
-        self._make(text="名称", font=Font(name="宋体", sz=12))
+    def test_explicit_none_keeps_original_family(self):
+        """显式传 None 才保留原件字体；界面不给这个口子，内部调试用。"""
+        self._make(text="名称", font=Font(name="微软雅黑", sz=12))
+        rep = self._run(font_zh=None, font_en=None)
+
+        ws = load_workbook(rep.output).active
+        self.assertEqual("微软雅黑", ws["A1"].font.name)
+        self.assertEqual(12, ws["A1"].font.sz)
+
+    def test_original_family_is_not_preserved_by_default(self):
+        """默认固定字体：原件是微软雅黑，中→英译文格也改成 Arial。"""
+        self._make(text="名称", font=Font(name="微软雅黑", sz=12))
         rep = self._run()
 
         ws = load_workbook(rep.output).active
-        self.assertEqual("宋体", ws["A1"].font.name)
+        self.assertEqual("Arial", ws["A1"].font.name)
         self.assertEqual(12, ws["A1"].font.sz)
 
     def test_written_cell_left_aligned_untouched_cells_keep_alignment(self):
@@ -120,7 +147,7 @@ class OutputStyleTest(unittest.TestCase):
         """--no-fit 是「保持原件版式」总开关：字体、对齐、换行都不动。"""
         self._make(text="名称", font=Font(name="宋体"),
                    alignment=Alignment(horizontal="center"))
-        rep = self._run(font_en="Arial", fit_display=False)
+        rep = self._run(fit_display=False)
 
         ws = load_workbook(rep.output).active
         self.assertEqual("宋体", ws["A1"].font.name)

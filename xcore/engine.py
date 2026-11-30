@@ -40,6 +40,13 @@ from . import bridge, casing, fit, guard, units
 CSV_FIELDS = ["工作表", "单元格", "原文", "处理结果", "原因", "单位换算",
               "备注", "显示处理"]
 
+# 2026-12-01 口径：译文固定字体，不给用户选。只作用于 Excel / WPS 表格里
+# 写回过译文的格，PDF 图纸译文、界面字体、原件里未翻译的格都不受影响。
+# 宋体和 Arial 是 Windows / WPS 自带字体，写进 xlsx 后客户机不用另装字库；
+# 个别没装该字机的环境由 Excel/WPS 自行回退，不会报错。
+DEFAULT_FONT_ZH = "宋体"      # 英→中：译文中文
+DEFAULT_FONT_EN = "Arial"     # 中→英：译文英文
+
 # 这些部件在保真实测里没有真实样本，或 openpyxl 已知会丢/重写。
 # 命中即拒收，理由用中文写给最终用户看，不暴露部件路径。
 _UNVERIFIED_PARTS = [
@@ -407,8 +414,8 @@ def _rewrite_sheet_refs(wb, renames):
 
 def translate_workbook(source, *, out_path=None, report_path=None, translator=None,
                        direction=guard.EN2ZH, config=None, allow_unverified=False,
-                       fit_display=True, font_zh=None, font_en=None,
-                       align_left=True):
+                       fit_display=True, font_zh=DEFAULT_FONT_ZH,
+                       font_en=DEFAULT_FONT_EN, align_left=True):
     """
     翻译一个 xlsx，返回 Report。
 
@@ -421,8 +428,9 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
         config            传给内核的完整配置；None 时读内核的 load_config()
         allow_unverified  命中未验证部件时是否仍继续（默认否，不许静默丢东西）
         fit_display       译文放不下时自动换行并加高行，保证显示完整（默认开）
-        font_zh / font_en 译文字体族名；留空表示保留原件字体。按方向二选一：
-                          en2zh 用 font_zh，zh2en 用 font_en
+        font_zh / font_en 译文字体族名，默认固定宋体 / Arial，按方向二选一：
+                          en2zh 用 font_zh，zh2en 用 font_en。
+                          显式传 None 才保留原件字体（内部调试用，界面不提供）
         align_left        写回译文的格默认左对齐（默认开）
 
     流程：预检 → 加载 → 判定收集 → 批量翻译并写回 → 显示完整处理 → 保存 + 出清单。
@@ -570,7 +578,8 @@ def translate_workbook(source, *, out_path=None, report_path=None, translator=No
             report.rows.append(row)
             touched.append((ws, cell, final, row))
 
-    # 6. 译文格版式。2026-12-01 口径：写回过的格统一设译文字体、左对齐；
+    # 6. 译文格版式。2026-12-01 口径：写回过的格统一设固定译文字体
+    #    （中文宋体 / 英文 Arial，见 DEFAULT_FONT_ZH / DEFAULT_FONT_EN）、左对齐；
     #    放不下的格开自动换行并按折行数给足行高。不改内容、不插硬换行、
     #    不拉宽列（改动整列代价更大），未翻译的格一律不碰。
     #    不再要求「译文比原件宽」：只要译文放不下就得换行，原件本来就显示
@@ -682,15 +691,18 @@ def main(argv=None):
                         help="文件含未验证对象时仍继续处理（不保证原样保留）")
     parser.add_argument("--no-fit", action="store_true",
                         help="译文放不下时不调整换行与行高，保持原件版式")
-    parser.add_argument("--font-zh", help="译文中文的字体族名，留空保留原件字体")
-    parser.add_argument("--font-en", help="译文英文的字体族名，留空保留原件字体")
+    # 命令行仍留覆盖口子，默认与引擎一致；正式界面不提供字体选项。
+    parser.add_argument("--font-zh", default=DEFAULT_FONT_ZH,
+                        help="译文中文的字体族名，默认宋体；传空串保留原件字体")
+    parser.add_argument("--font-en", default=DEFAULT_FONT_EN,
+                        help="译文英文的字体族名，默认 Arial；传空串保留原件字体")
     args = parser.parse_args(argv)
 
     try:
         result = translate_workbook(
             args.file, out_path=args.out, direction=args.direction,
             allow_unverified=args.force, fit_display=not args.no_fit,
-            font_zh=args.font_zh, font_en=args.font_en)
+            font_zh=args.font_zh or None, font_en=args.font_en or None)
     except RejectedFile as exc:
         print(str(exc))
         return 2

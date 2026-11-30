@@ -5,6 +5,7 @@ Excel 工作表混入类的离线集成测试。
 覆盖三件事：方向映射、后台转换能出译文和清单、预检拒收时会停下来问用户。
 """
 
+import inspect
 import os
 import queue
 import tempfile
@@ -109,6 +110,14 @@ class SheetMixinTest(unittest.TestCase):
         self.assertEqual("metric", h.translator.calls[0].get("units"))
         self.assertFalse(h.translator.calls[0].get("save"))
 
+    def test_worker_applies_fixed_font_without_config(self):
+        """2026-12-01 口径：不读 config，译文格直接落固定字体（英→中=宋体）。"""
+        h = Host()
+        h._xlsx_worker([self.path], guard.EN2ZH)
+        out = load_workbook(os.path.join(self.tmp.name, "【中文】询价信息.xlsx"))
+        self.assertEqual(engine.DEFAULT_FONT_ZH, out.active["A1"].font.name)
+        out.close()
+
     def test_auto_source_resolves_in_real_translator(self):
         """真实内核在「自动识别→中文」下会按英文格去翻，不是空跑。
 
@@ -151,6 +160,8 @@ class SheetMixinTest(unittest.TestCase):
         args = thread.call_args.kwargs["args"]
         self.assertEqual(guard.EN2ZH, args[1])
         self.assertEqual(("auto", "zh"), args[2:4])
+        # 字体固定后不再往后台传字体配置快照，只剩 文件/方向/源语言/目标语言
+        self.assertEqual(4, len(args))
         self.assertTrue(h.busy)
         # 推断结果要写进日志，不能闷头按猜出来的方向跑
         self.assertTrue(any("英文→中文" in str(c) for c in h._say.call_args_list))
@@ -178,6 +189,53 @@ class SheetMixinTest(unittest.TestCase):
         self.assertEqual(1, len(h.asked))
         self.assertFalse(os.path.exists(
             os.path.join(self.tmp.name, "【中文】询价信息.xlsx")))
+
+
+class FixedFontUiTest(unittest.TestCase):
+    """2026-12-01 口径的静态门禁：字体不可选，且只改表格译文格。
+
+    不启动 Tk（无图形环境下建不了窗口），直接扫源码确认下拉、配置读写
+    都已移除，同时确认界面字体 / PDF 图纸译文那条路径一行没被误删。
+    """
+
+    ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def _src(self, name):
+        with open(os.path.join(self.ROOT, name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_engine_defaults_are_fixed(self):
+        """引擎缺省值就是宋体 / Arial，调用方不传也生效。"""
+        sig = inspect.signature(engine.translate_workbook)
+        self.assertEqual("宋体", sig.parameters["font_zh"].default)
+        self.assertEqual("Arial", sig.parameters["font_en"].default)
+        self.assertEqual("宋体", engine.DEFAULT_FONT_ZH)
+        self.assertEqual("Arial", engine.DEFAULT_FONT_EN)
+
+    def test_settings_page_has_no_font_dropdown(self):
+        """设置页的「表格译文字体」整段已删；界面字体那段仍在。"""
+        app = self._src("app.py")
+        for gone in ("var_font_zh", "var_font_en", "sel_font_zh",
+                     "_output_font_families", "self.xlsx_font =",
+                     'cfg["xlsx_font"] =', 'T("表格译文字体")'):
+            self.assertNotIn(gone, app, "设置页仍残留字体选择：%s" % gone)
+        self.assertIn("def _font_families(self)", app)
+        self.assertIn("clean_font(", app)
+
+    def test_worker_does_not_read_font_config(self):
+        """后台不再读 config 的字体，直接用引擎常量。"""
+        src = self._src("excel_sheet.py")
+        self.assertNotIn("xlsx_font", src)
+        self.assertNotIn("load_config", src)
+        self.assertIn("engine.DEFAULT_FONT_ZH", src)
+        self.assertIn("engine.DEFAULT_FONT_EN", src)
+
+    def test_retired_i18n_keys_are_gone(self):
+        """下拉撤掉后，对应的英文词条也不该留在词表里。"""
+        from core.i18n_en import EN
+        for key in ("表格译文字体", "只作用于 Excel 译文", "译文字体",
+                    "保留原件字体"):
+            self.assertNotIn(key, EN)
 
 
 if __name__ == "__main__":
