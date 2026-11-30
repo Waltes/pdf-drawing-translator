@@ -73,6 +73,65 @@ _STANDALONE_UNITS = re.compile(
     r"(?<![\w])(?:mm|cm|km|kg|kpa|mpa|pa|pcs|pc|min)(?![\w])",
     re.IGNORECASE)
 
+# ---- 单位写法规范化 ------------------------------------------------
+# 2026-12-01 客户原话：「2Mm 这种单位错误是不可接受的」。
+#
+# 数据来源是模型，不是本地规则。2026-11-19 的运行记录里：
+#   032*2mm圆管  -> 032×2Mm round tube
+#   25*1.5mm方管 -> 25×1.5Mm square tube
+# 同一批里 `ø20mm` 又是对的 —— 不是稳定错读，是模型偶发把单位首字母大写。
+# 定制版侥幸挡住了（全大写路径先把数字后的单位降成小写再还原），通用版
+# 一路放行，因为通用版的设计是「不做任何大小写转换」。
+#
+# 但单位不是大小写风格，是量纲：mm 写成 Mm 在国际单位制里是「兆米」，
+# 和毫米差六个数量级；车间照着加工就是全批报废。所以这一条不受
+# 「通用版不转换」的限制 —— 它纠正的是错，不是替人决定风格。
+#
+# 只收两个字母以上、且紧跟数字、后面不再接字母数字的单位：
+#   · 单字母（m / g / t / n / s / h / A / V）在图纸上同时是型号、硬度、
+#     等级、编号，2M、2H、2A、2T 这种写法远多于单位，改了就把人家的
+#     型号改坏了 —— 宁可漏，不可误；
+#   · 后面还接字母数字的是规格代号（2Mm3 之类），整串不碰。
+_UNIT_CANON = {
+    "mm": "mm", "cm": "cm", "dm": "dm", "km": "km",
+    "kg": "kg", "mg": "mg",
+    "pa": "Pa", "kpa": "kPa", "mpa": "MPa",
+    "hz": "Hz", "min": "min",
+}
+
+# 数字 +（可选空格）+ 单位。单位按长度降序，免得 kpa 里的 pa 先被吃掉。
+_UNIT_TYPO = re.compile(
+    r"(?P<num>[0-9])(?P<gap>\s*)(?P<unit>"
+    + "|".join(sorted(_UNIT_CANON, key=len, reverse=True))
+    + r")(?![\w])",
+    re.IGNORECASE)
+
+
+def _unit_canon(raw):
+    """把一个单位符号归一成 SI 正确写法；不在表里就原样返回。"""
+    return _UNIT_CANON.get((raw or "").strip().lower(), raw)
+
+
+def fix_units(text):
+    """
+    把数字后面写错的单位符号改回正确写法：2Mm / 2MM / 2mM -> 2mm。
+
+    只动「数字紧跟单位」这一种形态，且只动表里的双字母以上单位。
+    已经写对的（2mm、2Pa）原样返回，不做任何多余转换 —— 这一步是
+    「纠正跑偏的」，不是「统一风格」，改得越少越安全。
+    """
+    if not text:
+        return text
+
+    def sub(m):
+        want = _unit_canon(m.group("unit"))
+        if want == m.group("unit"):
+            return m.group(0)          # 本来就对，连空格都不重排
+        return m.group("num") + m.group("gap") + want
+
+    return _UNIT_TYPO.sub(sub, text)
+
+
 # 私有区字符做占位符：upper() 不会改动它们，还原时也不会与正文冲突
 _PLACE_BASE = 0xE000
 _PLACE_RE = re.compile("[\ue000-\ue0ff]")
@@ -103,7 +162,12 @@ def _protect(text, overrides):
             out = pat.sub(lambda m, k=overrides[word]: stash(m, k), out)
 
     # 2) 紧跟数字的单位
-    out = _UNIT_AFTER_NUM.sub(lambda m: stash(m, m.group(0).lower()), out)
+    #    这里不是简单 .lower()：Pa / kPa / MPa / Hz 的正确写法本身带大写，
+    #    一律降小写会把 2Pa 写成 2pa（SI 里 pa 是错的）。查表归一。
+    out = _UNIT_AFTER_NUM.sub(
+        lambda m: stash(m, _unit_canon(m.group(0).strip())
+                       if m.group(0).strip().lower() in _UNIT_CANON
+                       else m.group(0).lower()), out)
     # 3) 独立成词的单位
     out = _STANDALONE_UNITS.sub(lambda m: stash(m, m.group(0).lower()), out)
     return out, table
@@ -148,6 +212,10 @@ def apply_style(text, overrides=None):
     """
     if not text:
         return text
+    # 先修单位写法：这是量纲，不是风格，两个版次都要过。
+    # 放在分支之前，因为通用版走 plain_case 且对「本来就混合大小写」的文本
+    # 直接返回 —— 而 2Mm 恰好是混合大小写，从那条路进来永远不会被修。
+    text = fix_units(text)
     if not edition.upper_case():
         return plain_case(text)
     return normalize_case(text, overrides)
