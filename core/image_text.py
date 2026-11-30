@@ -323,12 +323,20 @@ def sample_colors(arr, rect, zoom, clip):
     return bg, fg, bg_std
 
 
+# 段末句号不进翻译。工程标注是一段标签，不是句子 —— `热镀锌材料喷塑黑色。`
+# 末尾那个句号在英文里没有对应物，送给模型只会多一个标点，或者更糟：
+# 它单独落在 OCR 框外时没人认领，译文写上去之后原句号还压在底下
+# （客户截图里 GALV 下面那个空心圈，2026-11-30 查证）。
+# 只去全角句号；半角 `.` 不动 —— 它可能是小数点后面那个点，也可能是缩写。
+_TAIL_FULLSTOP = re.compile(r"[。．]\s*$")
+
+
 def clean_ocr_text(text):
-    """收拾 OCR 的脏活：各种破折号会被识别成奇怪的字符"""
+    """收拾 OCR 的脏活：各种破折号会被识别成奇怪的字符、段末带句号"""
     text = (text or "").strip()
     text = text.replace("—", "-").replace("–", "-").replace("“", '"').replace("”", '"')
     text = re.sub(r"\s{2,}", " ", text)
-    return text
+    return _TAIL_FULLSTOP.sub("", text)
 
 
 # 直径符号被 OCR 读坏，这批图纸上有两种形态：
@@ -1115,6 +1123,76 @@ def _join_split(a, b):
             "ink_box": ink}
 
 
+def _drop_shadow_chars(cands, ov_em=(0.05, 0.85), row_em=0.35):
+    """
+    裁掉「同一个汉字被前后两条各认一次」的重影。两个版次都要跑。
+
+    怎么来的（2026-11-30 实测 3.05 米护栏第 2 页）：
+        OCR 把「数量：900个，表面处理：热镀锌材料喷塑黑色。」切成四条，
+        前一条（`900个，美`）的框右沿压进后一条（`表面处理:`）6.7pt ——
+        那 6.7pt 正是「表」字的左半截。前一条把它读成「美」，后一条把整字
+        读成「表」。于是页面上留下了 `900个，美`，译文成了
+        `QTY: 900 pcs, US` —— 客户一眼就看到「US」，而原文里根本没有美国。
+
+    为什么不靠翻译救：送进去的原文多一个字，模型只会忠实翻那个错字。
+    也不能靠合并救：合并之后是「…900个，美表面处理:…」，错字还在里面。
+
+    判据三条，缺一条就会误伤（比如把正常紧排的两个词切坏）：
+      · 同一行 —— 纵向中心差 ≤ row_em 个字高；
+      · 横向重叠在 0.05~0.85 个字高之间 —— 小于下限是框贴边（正常），
+        大于上限说明重叠已经超过整字，那是整条重复识别，不属于这里的病；
+      · 重叠两侧都是汉字 —— 西文按词切框，不会出现半个字母被认成另一个字母。
+    重叠区判给右边那条（它把整字读对了），左边那条去掉末字、框收到分界处。
+    """
+    if len(cands) < 2:
+        return cands
+    # 先按行归堆，只在同一行里两两比 —— 上下两行的框挨着不算重叠
+    rows, cur = [], []
+    for c in sorted(cands, key=lambda x: (x["rect"].y0 + x["rect"].y1) / 2):
+        cy = (c["rect"].y0 + c["rect"].y1) / 2
+        if cur:
+            p = cur[-1]
+            py = (p["rect"].y0 + p["rect"].y1) / 2
+            if abs(cy - py) > max(p["rect"].height, 1.0) * row_em:
+                rows.append(cur)
+                cur = []
+        cur.append(c)
+    if cur:
+        rows.append(cur)
+
+    out = []
+    for row in rows:
+        row.sort(key=lambda c: c["rect"].x0)
+        keep = []
+        for c in row:
+            if keep:
+                a = keep[-1]
+                ov = a["rect"].x1 - c["rect"].x0
+                h = max(a.get("ink_h") or 0.0, c.get("ink_h") or 0.0,
+                        a["rect"].height, c["rect"].height)
+                ta, tb = a["text"].rstrip(), c["text"].lstrip()
+                if (h > 0 and ov_em[0] * h <= ov <= ov_em[1] * h
+                        and ta and tb
+                        and textfit.is_wide(ta[-1]) and textfit.is_wide(tb[0])):
+                    a["text"] = ta[:-1]
+                    a["rect"].x1 = c["rect"].x0
+                    ib = a.get("ink_box")
+                    if ib:
+                        # 墨迹框跟着收，但至少留一半 —— 收到分界处可能把自己
+                        # 最后那个标点的墨迹切在外头，涂白就漏了
+                        a["ink_box"] = pymupdf.Rect(
+                            ib.x0, ib.y0,
+                            max(c["rect"].x0, ib.x0 + ib.width * 0.5), ib.y1)
+                    if not a["text"].strip():
+                        # 左边这条本来就只有一个字，整条都是重影。
+                        # 只删它，右边那条照常留下 —— 这里不能 continue，
+                        # continue 会把右边这条也跳过（实测整行消失）。
+                        keep.pop()
+            keep.append(c)
+        out.extend(keep)
+    return out
+
+
 def _merge_split_labels(cands, gap_em=0.6, row_em=0.35):
     """
     把同一行上被 OCR 切碎的标注合并回一条。只在严格模式用。
@@ -1395,6 +1473,9 @@ def process_page_images(page, translate_fn, used_rects, report,
     if not candidates:
         return 0
 
+    # 先把 OCR 的「重影字」裁掉，再谈合并 —— 顺序不能倒：合并之后两条并成
+    # 一条，就再也分不出哪半截是重复识别的了（详见 _drop_shadow_chars）。
+    candidates = _drop_shadow_chars(candidates)
     # 严格模式：先把被 OCR 切碎的同一条标注拼回去，再翻译、再排版。
     # 必须放在翻译之前 —— 切碎翻译出来的英文是按半句翻的，前半句
     # MATERIAL: 后面没有宾语，翻出来也不通。
