@@ -140,6 +140,11 @@ a = Analysis(
     # 顺着这条路径找到它 —— 漏掉的话中文界面一切正常、切成英文就崩，最难查
     hiddenimports=["tkinterdnd2", "core.i18n_en", "core.word_export",
                    "core.word_doc",
+                   # 右侧预览：PIL 的 Tk 绑定是运行时按需导入的，
+                   # PyInstaller 的 Pillow hook 不一定把 ImageTk 收进来。
+                   # 漏掉的表现是「源码能跑、装完预览一片空白」，
+                   # 而且不报错 —— PhotoImage 拿不到就只显示一句提示。
+                   "PIL.ImageTk", "PIL._tkinter_finder",
                    # 第二张工作表的引擎：app.py 在方法里才引用，静态分析容易漏，
                    # 漏了就是「源码能跑、打包后切到表格页报缺组件」
                    "xcore", "xcore.bridge", "xcore.engine", "xcore.guard",

@@ -95,6 +95,18 @@ class ExcelSheetMixin:
         self.files = self.files_pdf if key == PDF_SHEET else self.files_xlsx
         self._fill_list()
 
+        # 右侧预览跟着页签走：Excel 页没有 PDF 可看，右栏直接收起，
+        # 把宽度还给表格那边的清单和日志；切回 PDF 页再展开。
+        try:
+            self._fit_preview()
+            if key == PDF_SHEET:
+                self._preview_src(self.files[0] if self.files else None)
+            else:
+                self._preview_locked = False
+                self.lbl_foot.config(text="")
+        except Exception:
+            pass
+
         # 拖拽区文案跟着换，Draw 由 DropZone.draw() 自己按 mode 取
         if hasattr(self, "drop"):
             self.drop.mode = key

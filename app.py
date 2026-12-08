@@ -346,6 +346,34 @@ def app_name_with_ver():
     return f"{app_title()} {v}".strip()
 
 
+# ---------------------------------------------------------------- 运行日志
+#
+# 装在这里的理由：app_version()/app_title() 已经有了，能写出「哪个版本出的问题」；
+# 而窗口还没建，后面所有步骤（建界面、读配置、翻译）都能留痕。
+# 上面那个 `sys.excepthook = _log_crash` 继续保留 —— 它管的是 core 导入失败
+# 这种「日志模块自己都起不来」的情况，两者不冲突。
+try:
+    from core import runlog
+    from core import feedback as feedback_mod
+    runlog.setup(version=app_version(),
+                 edition=("定制版" if _edition.is_custom() else "通用版"))
+    runlog.install_hooks()
+except Exception:
+    # 日志装不上不能拦住启动。所有调用点都判空，不是到处 try
+    runlog = None
+    feedback_mod = None
+
+try:
+    from preview_pane import PreviewPane
+except Exception:
+    PreviewPane = None
+
+try:
+    from feedback_ui import FeedbackDialog
+except Exception:
+    FeedbackDialog = None
+
+
 def _initial_lang(cfg):
     """
     首次运行用哪种界面语言。
@@ -1684,7 +1712,11 @@ class App(ExcelSheetMixin, GlassWindow):
         root_cls = TkinterDnD.Tk if HAS_DND else None
         # theme 一定要传进去：GlassWindow 里是 `theme or Theme()`，
         # 不传就把上面刚按配置建好的主题覆盖成默认值，字体和配色全白设
-        super().__init__(size=(880, 840), theme=self.theme, root_cls=root_cls,
+        # 尺寸：(宽, 高)。宽度 1240 是为了容下右侧预览框 —— 原来的 880 是
+        # 单栏布局的量，塞进一个 500 宽的预览会把左栏压到 380，
+        # 三个下拉和文件列表全部变形。高度 900 给日志区和底部操作条留位置。
+        # 屏幕不够大时 GlassWindow 会按屏幕夹紧，_fit_preview 再决定要不要收起预览。
+        super().__init__(size=(1240, 900), theme=self.theme, root_cls=root_cls,
                          icon_path=ICON_ICO)
 
         self.win.title(app_title())
@@ -1706,6 +1738,17 @@ class App(ExcelSheetMixin, GlassWindow):
         self.balance_text = ""
         self.balance_amount = None
         self.translator = Translator()
+        # 本轮任务的源文件 / 成品清单，「报告问题」要用它们决定
+        # 「附带图纸」这几个勾选项是几份、能不能勾
+        self._task_src = []
+        self._task_out = []
+        self._task_stats = {}
+        # 用户在预览里手动翻过页之后，本轮就不再自动跳到成品 ——
+        # 他正在看某页的某个位置，成品一到就把画面换掉，等于把书抽走
+        self._preview_locked = False
+        # 预览当前显示的是哪个文件（源或成品路径），换文件时用来判重
+        self._preview_path = None
+        self._fb_dlg = None
 
         self._build_ui()
         self._fill_list()
@@ -1713,6 +1756,28 @@ class App(ExcelSheetMixin, GlassWindow):
         self._poll_queue()
         self._apply_opacity()
         self._bring_to_front()
+        # Tk 回调里的异常，Tkinter 会自己 print 到 stderr 然后吞掉。
+        # 打包成 windowed 程序之后 stderr 是空的 —— 客户看到的现象就是
+        # 「点了按钮什么都没发生」，而我们这边一条记录都没有。
+        try:
+            self.win.report_callback_exception = self._report_callback_exception
+        except Exception:
+            pass
+        if runlog:
+            runlog.info("界面已建立 · 窗口 %dx%d · 语言 %s",
+                        self._size[0], self._size[1], i18n.get_lang())
+
+    def _report_callback_exception(self, exc, val, tb):
+        """Tk 控件回调里抛出的异常都到这里。只记录，不弹窗打断用户。"""
+        try:
+            if runlog:
+                runlog.error("界面回调异常", exc_info=(exc, val, tb))
+        except Exception:
+            pass
+        try:
+            traceback.print_exception(exc, val, tb)
+        except Exception:
+            pass
 
     def _set_window_icon(self):
         """
@@ -1777,6 +1842,64 @@ class App(ExcelSheetMixin, GlassWindow):
         host = tk.Frame(parent, bg=GLASS_TINT)
         host.pack(fill="both", expand=True, padx=t.px(16), pady=(0, t.px(12)))
 
+        # ---- 底部操作条 ----
+        # 必须先 pack 且 side="bottom"：放在中间内容之后 pack 的话，
+        # 上面的卡片已经占满剩余空间，这条会被挤成 0 高度直接看不见。
+        # 这里是「报告问题」唯一的入口，被挤掉了用户就没法反馈。
+        self.foot = tk.Frame(host, bg=GLASS_TINT, height=t.px(28))
+        self.foot.pack(side="bottom", fill="x", pady=(t.px(8), 0))
+        # 关掉尺寸传播并显式给高度。
+        #
+        # 不这么做的话，_fit_vertical 在 _build_ui 末尾读它的 winfo_reqheight
+        # 拿到的是 1 —— 那时 Tk 还没重新算几何（idle 任务没跑），而 Frame 的
+        # 需求高度要等子控件摆完才出来。于是「底部条占用高度」少算 27 像素，
+        # 日志区被多分了空间后又挤掉了，表现出来就是日志框只剩一条线。
+        # Canvas 控件（按钮、卡片）没这个问题，它们在构造时就定死了高度。
+        self.foot.pack_propagate(False)
+        self.btn_feedback = RoundButton(
+            self.foot, t, T("报告问题"), kind="ghost", height=28, width=104,
+            font_size=t.font_size - 1, command=self._open_feedback)
+        self.btn_feedback.pack(side="right")
+        self.btn_logs = RoundButton(
+            self.foot, t, T("打开日志"), kind="ghost", height=28, width=96,
+            font_size=t.font_size - 1, command=self._open_logs)
+        self.btn_logs.pack(side="right", padx=(0, t.px(8)))
+        self.lbl_foot = tk.Label(
+            self.foot, text="", bg=GLASS_TINT, fg=TEXT_FAINT,
+            font=t.font(t.font_size - 2), anchor="w")
+        self.lbl_foot.pack(side="left")
+
+        main = tk.Frame(host, bg=GLASS_TINT)
+        main.pack(fill="both", expand=True)
+
+        # ---- 右侧预览 ----
+        # 先 pack 右栏：pack 是按顺序分空间的，左边先占的话右边只能捡剩的，
+        # 窗口一窄预览就被压成一条缝。右栏固定宽度，左边自然吃掉剩下的。
+        self.preview_holder = tk.Frame(main, bg=GLASS_TINT, width=t.px(420))
+        # 关掉尺寸传播，否则它会缩到内容（预览里那点工具栏按钮）的宽度，
+        # 我们设的宽度等于白设
+        self.preview_holder.pack_propagate(False)
+        self.preview_holder.pack(side="right", fill="both", padx=(t.px(12), 0))
+        self._preview_on = True
+        self.preview = None
+        if PreviewPane is not None:
+            try:
+                self.preview = PreviewPane(self.preview_holder, t,
+                                           on_close=self._toggle_preview,
+                                           on_user_action=self._on_preview_action)
+                self.preview.pack(fill="both", expand=True)
+            except Exception:
+                # 预览装不上不该拖垮整个界面：翻译本身不依赖它
+                if runlog:
+                    runlog.exception("预览控件初始化失败")
+                self.preview = None
+
+        # 以下所有卡片本来都直接挂在 host 上。这里把 host 换成左栏，
+        # 后面十几处父容器参数一个都不用改 —— 逐个改反而容易漏一个，
+        # 漏的那个会跑到两栏外面去，肉眼还看不出来。
+        host = tk.Frame(main, bg=GLASS_TINT)
+        host.pack(side="left", fill="both", expand=True)
+
         # 状态条：模型 / 余额 / 本次花费
         self.card_strip = Card(host, t, radius=12, padding=14, shadow=12,
                                shadow_alpha=100, height=78)
@@ -1784,8 +1907,12 @@ class App(ExcelSheetMixin, GlassWindow):
 
         # 两张工作表共用一个窗口。页签放在全局状态条下面；切页只换内容，
         # 卡片数量不变，_fit_vertical 的分配逻辑不用推倒重来。
-        self.sheetbar = tk.Frame(host, bg=GLASS_TINT)
+        #
+        # 高度显式给 + 关掉传播，理由同下面的 foot：Frame 的 reqheight 在
+        # idle 之前是 1，_fit_vertical 会少算这 32 像素。
+        self.sheetbar = tk.Frame(host, bg=GLASS_TINT, height=t.px(32))
         self.sheetbar.pack(fill="x", pady=(0, t.px(12)))
+        self.sheetbar.pack_propagate(False)
         for _key, _label in ((PDF_SHEET, T("PDF 图纸翻译")),
                              (XLS_SHEET, T("Excel 表格翻译"))):
             _b = RoundButton(self.sheetbar, t, _label,
@@ -1843,6 +1970,9 @@ class App(ExcelSheetMixin, GlassWindow):
                                   font=t.font(t.font_size), relief="flat")
         self.listbox.pack(fill="both", expand=True, padx=t.px(8), pady=t.px(6))
         self.listbox.bind("<Delete>", lambda e: self._remove_selected())
+        # 点列表里某一项就预览它。用 <<ListboxSelect>> 而不是 <Button-1>：
+        # 键盘上下键选中同样应该切预览，那条路不发 Button 事件
+        self.listbox.bind("<<ListboxSelect>>", self._on_list_select)
         # 空列表要有个说法。一片空白会让人怀疑是不是坏了
         self.lbl_empty = tk.Label(
             wrap, text=T("还没有添加文件\n把 PDF 图纸拖进上面的方框，或点它选择"),
@@ -2071,8 +2201,11 @@ class App(ExcelSheetMixin, GlassWindow):
         # 不需要先把界面刷一遍。
         gap = t.px(12)
         title_h = self.title_bar.winfo_reqheight()
-        # host 可用高度：窗口高 - 标题栏 - 底部留白
-        avail = self._size[1] - title_h - t.px(12)
+        # 底部操作条也要先扣掉。它固定贴在底边，漏算的话上面那些卡片会
+        # 把它的位置吃掉 —— 表现就是「报告问题」按钮时有时无。
+        foot_h = self.foot.winfo_reqheight() + t.px(8)
+        # host 可用高度：窗口高 - 标题栏 - 底部条 - 底部留白
+        avail = self._size[1] - title_h - t.px(12) - foot_h
         # 固定不动的部分，加上它们之间的间距（四段 12，两段 8）
         fixed = (self.card_strip.winfo_reqheight()
                  + self.sheetbar.winfo_reqheight()
@@ -2098,18 +2231,105 @@ class App(ExcelSheetMixin, GlassWindow):
             drop_h, list_h = d_min, l_min
 
         log_h = flex - drop_h - list_h
-        if log_h < t.px(44):
-            # 还是放不下：先压日志到 44，不够再压列表，最后才动拖拽区
-            need = t.px(44) - log_h
-            list_h = max(int(l_min * 0.72), list_h - need)
-            need = t.px(44) - (flex - drop_h - list_h)
+        # 日志区下限分两档，不能一味要大。
+        #
+        # 宽裕时给 84（约四行 11 号字）——「这 3 条没译出来」「曲线文字还有
+        # 6 处改不动」这些判断要不要重跑的凭据全在日志里，只给一条细线等于没提示。
+        #
+        # 但 656 高的窗口（1366 屏 @125%，很常见的笔记本）连 44 都紧张：
+        # 硬保 84 会把「开始转换」挤成 1 像素高 —— 那是用户完成任务的唯一入口，
+        # 比少看两行日志严重得多。所以空间不够时退回 46，先把按钮保住。
+        log_min = t.px(84)
+        if flex < t.px(82) + t.px(96) + log_min:
+            log_min = t.px(46)
+        if log_h < log_min:
+            # 按「列表 → 拖拽区」的顺序让位。拖拽区放到最后压：它只是入口，
+            # 真被压没了还有「选择文件」这条路，而列表要用来确认翻的是哪几份。
+            need = log_min - log_h
+            cut = min(need, max(0, list_h - int(l_min * 0.72)))
+            list_h -= cut
+            need -= cut
             if need > 0:
-                drop_h = max(int(d_min * 0.72), drop_h - need)
+                cut = min(need, max(0, drop_h - int(d_min * 0.72)))
+                drop_h -= cut
+                need -= cut
             log_h = flex - drop_h - list_h
 
-        self.card_drop.config(height=max(drop_h, t.px(60)))
-        self.card_list.config(height=max(list_h, t.px(64)))
-        self.card_log.config(height=max(log_h, t.px(34)))
+        # 极端矮窗口（1100x656 @125%，逻辑只有 525 高）的兜底。
+        #
+        # 上面那套「各保地板」的逻辑在这种尺寸下会算出负的日志高度，
+        # 随后 config(height=max(log_h, 34)) 又把日志强行撑到 34，
+        # 总高度超过容器 —— pack 从上往下分，最后的「开始转换」和进度条
+        # 直接拿到 1 像素。这是 1366x768 笔记本 125% 缩放下的真实尺寸，
+        # 不是构造出来的极端值。
+        #
+        # 这时只能牺牲到底：三块按比例分剩下的空间，日志可以为 0，
+        # 但主按钮必须留住。
+        if log_h < 0:
+            r = max(0, flex) / float(d_max + l_max)
+            drop_h = max(0, int(d_max * r))
+            list_h = max(0, int(l_max * r))
+            log_h = max(0, flex - drop_h - list_h)
+
+        self.card_drop.config(height=max(drop_h, t.px(24)))
+        self.card_list.config(height=max(list_h, t.px(24)))
+        self.card_log.config(height=max(log_h, t.px(1)))
+        # 布局分配记一笔 debug：客户报「日志框看不见」时，
+        # 光看截图分不出是「算小了」还是「被 pack 挤掉了」，这四个数字能直接判。
+        if runlog:
+            runlog.debug("高度分配 avail=%s fixed=%s flex=%s → drop=%s list=%s "
+                         "log=%s q_min=%s", avail, fixed, flex, drop_h, list_h,
+                         log_h, g_min)
+
+        # 高度分完了，再分宽度：预览占多少由窗口宽度决定
+        self._fit_preview()
+
+    def _fit_preview(self):
+        """
+        右侧预览区的宽度分配。
+
+        三条约束，任何一条不满足就收起预览：
+
+        · 预览最窄要 240 逻辑像素 —— 比这更窄时，A3 图纸上的字缩到
+          三四个像素，预览就成了个装饰性的灰块，占地方还没用；
+        · 左侧内容区最窄要 560 —— 那里面是三个下拉、文件列表、主按钮，
+          挤到 560 以下「输出单位」那一行会被裁掉（历史上出过这个 bug，
+          见 card_opt 上面的注释）；
+        · Excel 页没有 PDF 可预览，直接收起。
+
+        窗口宽到 1240（默认）时，预览拿 42%，约 500 像素，
+        够看清 A3 图的说明文字；拉到全屏则封顶 680，再多也没意义 ——
+        预览再宽，用户也不会在软件里做审图，最后还是导出去看。
+        """
+        t = self.theme
+        holder = getattr(self, "preview_holder", None)
+        if holder is None:
+            return
+        if self.sheet == XLS_SHEET or not self._preview_on or self.preview is None:
+            holder.pack_forget()
+            return
+
+        total = self._size[0] - t.px(32)          # host 左右各 16
+        gap = t.px(12)
+        min_left = t.px(560)
+        want = int(total * 0.42)
+        want = max(t.px(300), min(want, t.px(680)))
+        if total - want - gap < min_left:
+            want = total - gap - min_left
+        if want < t.px(240):
+            holder.pack_forget()
+            return
+
+        holder.config(width=want)
+        if not holder.winfo_ismapped():
+            holder.pack(side="right", fill="both", padx=(gap, 0))
+
+    def _toggle_preview(self):
+        """收起 / 展开预览。收起来之后左栏变宽，适合小屏或只想专心看日志。"""
+        self._preview_on = not self._preview_on
+        self._fit_preview()
+        if runlog:
+            runlog.info("预览区%s", "展开" if self._preview_on else "收起")
 
     # ----------------------------- 三个下拉 -----------------------------
     def _fit_select(self, sel, cap):
@@ -2200,6 +2420,16 @@ class App(ExcelSheetMixin, GlassWindow):
         self._apply_palette_names()
         # 换主题后，之前生成的圆角图、按钮底色都是旧颜色，必须整块重画。
         # body 本身也要重建：它上面挂着所有子控件，销毁后原对象已经没用了。
+        #
+        # 预览面板要先显式销毁：它自带一条渲染线程和一个 after 轮询，
+        # 控件被 Tk 递归销毁时 Python 侧的 destroy 并不会被调到，
+        # 那条轮询会继续对着已经不存在控件跑。
+        if getattr(self, "preview", None) is not None:
+            try:
+                self.preview.destroy()
+            except Exception:
+                pass
+            self.preview = None
         for child in list(self.win.winfo_children()):
             # 设置窗口是主窗口的 Toplevel 子窗口，不能跟着一起销毁：
             # 点「保存并关闭」时它正在自己的回调里，销毁掉之后就再也关不掉了
@@ -2219,6 +2449,14 @@ class App(ExcelSheetMixin, GlassWindow):
         # 只能把图纸重翻一遍。
         if getattr(self, "btn_word", None) is not None and self.word_jobs:
             self.btn_word.set_enabled(not self.busy)
+        # 预览也是新建的，得把当前文件重新喂进去。
+        # 不接回来的话，用户改一下字号或配色，右边预览就变成一片空白 ——
+        # 而他刚刚看的正是这份图纸。
+        if self.preview is not None and self._preview_path:
+            try:
+                self._preview_src(self._preview_path)
+            except Exception:
+                pass
         self._apply_opacity()
         self._apply_shape()
 
@@ -2314,6 +2552,10 @@ class App(ExcelSheetMixin, GlassWindow):
                 added += 1
         if added:
             self._fill_list()
+            # 列表本来是空的 → 第一份自动上预览。已经有一份在预览里就不动：
+            # 用户可能正看着它，追加几份就换掉画面没有任何理由。
+            if self.sheet == PDF_SHEET and not self._preview_path:
+                self._preview_src(self.files[0])
         return added
 
     def _replace_paths(self, paths):
@@ -2334,6 +2576,9 @@ class App(ExcelSheetMixin, GlassWindow):
         dropped = len([p for p in self.files if p not in clean])
         self.files = clean
         self._fill_list()
+        # 拖进来就是要翻这几份，预览直接给第一份
+        if self.sheet == PDF_SHEET:
+            self._preview_src(clean[0])
         return len(clean), dropped
 
     def _on_drop(self, event):
@@ -2388,6 +2633,8 @@ class App(ExcelSheetMixin, GlassWindow):
             return
         self.files.clear()
         self._fill_list()
+        if self.sheet == PDF_SHEET:
+            self._preview_src(None)
 
     def _refresh_count(self):
         self.lbl_count.config(text=i18n.fmt("待翻译文件（{n}）", n=len(self.files)))
@@ -2543,10 +2790,150 @@ class App(ExcelSheetMixin, GlassWindow):
 
     # ----------------------------- 日志 -----------------------------
     def _say(self, text, tag="dim"):
+        """
+        界面日志。同时抄一份进运行日志文件。
+
+        为什么界面和文件要各留一份：界面是给用户当场看的，关窗即失；
+        文件是给我们事后查的，客户昨天那次现在还在。两边内容一样，
+        但用途不同 —— 所以这里只管往两边各写一次，不做任何过滤。
+
+        级别按 tag 映射：err 记成 error，warn 记成 warning，其余 info。
+        排查时按级别筛一遍，就能把「正常的进度」和「真的出事了」分开。
+        """
         self.log.config(state="normal")
         self.log.insert("end", text + "\n", tag)
         self.log.see("end")
         self.log.config(state="disabled")
+        if runlog:
+            try:
+                msg = text
+                if tag == "err":
+                    runlog.error("%s", msg)
+                elif tag == "warn":
+                    runlog.warn("%s", msg)
+                else:
+                    runlog.info("%s", msg)
+            except Exception:
+                pass
+
+    # ----------------------------- 预览 -----------------------------
+    #
+    # 预览和数据流是三件事，别混着理解：
+    #   源文件 → set_source（拖进来、点列表里某一项时触发）
+    #   成品   → set_output（这一份翻完时触发，用户手动翻过页就不抢画面）
+    #   收起   → Excel 页、窗口太窄、用户点了 ×
+    def _preview_src(self, path=None):
+        """预览某份源文件。path 为空时取列表第一份。"""
+        if self.preview is None or self.sheet != PDF_SHEET:
+            return
+        if path is None:
+            path = self.files[0] if self.files else None
+        self._preview_path = path
+        # 用户主动选了一份新的 → 重新接管自动跟随，之后成品出来可以跳
+        self._preview_locked = False
+        self.lbl_foot.config(text="")
+        if path:
+            self.preview.set_source(path)
+        else:
+            self.preview.clear()
+
+    def _preview_out(self, path):
+        """
+        这一份翻完了，跳到成品。
+
+        用户如果正在预览里翻页看细节，就不动他的画面 —— 成品一出来就把
+        页面换掉，等于正看着的书被人抽走。只在底部提示一句「已生成」。
+        """
+        if self.preview is None or self.sheet != PDF_SHEET:
+            return
+        if self._preview_locked:
+            try:
+                self.lbl_foot.config(
+                    text=i18n.fmt("译文已生成：{f}（预览保持在你正在看的位置）",
+                                  f=os.path.basename(path)))
+            except Exception:
+                pass
+            return
+        self._preview_path = path
+        self.preview.set_output(path)
+
+    def _on_list_select(self, event=None):
+        """点了列表里某一份 → 预览它。"""
+        if self.sheet != PDF_SHEET or self.preview is None:
+            return
+        try:
+            sel = self.listbox.curselection()
+        except Exception:
+            return
+        if not sel:
+            return
+        i = sel[0]
+        if 0 <= i < len(self.files):
+            self._preview_src(self.files[i])
+
+    def _on_preview_action(self):
+        """用户在预览里操作过（翻页 / 切原文译文 / 缩放）。"""
+        self._preview_locked = True
+
+    # ----------------------------- 反馈 -----------------------------
+    def _open_feedback(self):
+        """
+        打开「报告问题」。
+
+        没有本轮任务也允许开 —— 用户可能刚开程序就发现某个界面问题。
+        这时源文件清单退化成当前待翻译列表，成品为空（勾选框会自动禁用）。
+        """
+        if FeedbackDialog is None:
+            d = ""
+            try:
+                from core import paths as _p
+                d = _p.LOG_DIR
+            except Exception:
+                pass
+            messagebox.showinfo(
+                T("报告问题"),
+                T("诊断组件没有加载成功，无法自动打包。\n"
+                  "可以手动把 logs 目录里的日志文件发给我们：\n") + d,
+                parent=self.win)
+            return
+        if self._fb_dlg is not None:
+            try:
+                self._fb_dlg.win.deiconify()
+                self._fb_dlg.win.lift()
+                return
+            except Exception:
+                self._fb_dlg = None
+        src = list(self._task_src) or list(self.files)
+        out = list(self._task_out)
+        try:
+            self._fb_dlg = FeedbackDialog(self, src_files=src, out_files=out,
+                                         stats=self._task_stats)
+            self._fb_dlg.win.bind(
+                "<Destroy>", lambda e: setattr(self, "_fb_dlg", None), add="+")
+        except Exception:
+            if runlog:
+                runlog.exception("打开反馈窗失败")
+            self._fb_dlg = None
+
+    def _open_logs(self):
+        """打开日志目录。用户想自己看一眼、或者手动发文件时用得上。"""
+        d = ""
+        try:
+            from core import paths as _p
+            d = _p.LOG_DIR
+        except Exception:
+            d = ""
+        if not d or not os.path.isdir(d):
+            messagebox.showinfo(T("运行日志"),
+                                T("还没有写过日志文件。"), parent=self.win)
+            return
+        try:
+            os.startfile(d)
+        except Exception:
+            try:
+                subprocess.Popen(["explorer", d])
+            except Exception:
+                messagebox.showinfo(T("运行日志"), d, parent=self.win)
 
     def _poll_queue(self):
         try:
@@ -2573,6 +2960,14 @@ class App(ExcelSheetMixin, GlassWindow):
                     if self.btn_word is not None and payload not in self.word_jobs:
                         self.word_jobs.append(payload)
                         self.btn_word.set_enabled(not self.busy)
+                elif kind == "preview":
+                    # 这份的译文已经写进磁盘，切过去让用户当场看效果。
+                    # 清单也在主线程维护，不去 worker 那边改共享 list ——
+                    # 两个线程同时 append 虽然不会崩，但「报告问题」读到的
+                    # 可能是半份清单，不如让唯一的消费者顺手记下来。
+                    if payload not in self._task_out:
+                        self._task_out.append(payload)
+                    self._preview_out(payload)
                 elif kind == "worddone":
                     ok, total = payload
                     self.busy = False
@@ -2633,6 +3028,26 @@ class App(ExcelSheetMixin, GlassWindow):
         self.word_jobs = []
         if self.btn_word is not None:
             self.btn_word.set_enabled(False)
+        # 「报告问题」要用的是**这一轮**的材料，不是上一轮的。
+        # 用户翻完看到成品不对马上反馈，那时如果清单还挂着上一轮的文件，
+        # 包里带的就是别的图纸 —— 比不带更糟。
+        self._task_src = list(self.files)
+        self._task_out = []
+        self._task_stats = {}
+        # 新一轮自动跟随成品，上一轮的手动锁定作废
+        self._preview_locked = False
+        self.lbl_foot.config(text="")
+        if runlog:
+            runlog.clear_task()
+            runlog.note_task(
+                文件数=len(self.files),
+                第一份=os.path.basename(self.files[0]) if self.files else "",
+                方向="%s → %s" % (self.sel_src.get(), self.sel_dst.get()),
+                文档类型=(self.sel_doc.get() if self.sel_doc is not None
+                          else "—"),
+                输出目录=(self.out_dir or "源文件旁"),
+                模型=getattr(self.translator.llm, "model", ""),
+            )
         self.log.config(state="normal")
         self.log.delete("1.0", "end")
         self.log.config(state="disabled")
@@ -2687,6 +3102,16 @@ class App(ExcelSheetMixin, GlassWindow):
                 self.msg_q.put(("log", (f"── {name}", "accent")))
 
                 info = pdf_engine.analyze_pdf(path)
+                # 「报告问题」里最值钱的一段上下文：这一份到底被识别成了什么。
+                # 「一行都没翻出来」和「翻出来 84 条但译错了」是两种完全不同的
+                # 故障，靠这五个数字就能分开。
+                if runlog:
+                    runlog.note_task(
+                        当前文件=name,
+                        页数=info["pages"],
+                        可提取字符=info["chars"],
+                        位图=info["images"],
+                        转曲页数=len(info.get("traced_pages") or []))
                 self.msg_q.put(("log", (
                     i18n.fmt("   共 {p} 页 · 可提取文字 {c} 个字符 · 位图 {i} 张",
                              p=info["pages"], c=info["chars"], i=info["images"]), "dim")))
@@ -2807,6 +3232,11 @@ class App(ExcelSheetMixin, GlassWindow):
                 if _edition.word_export():
                     self.msg_q.put(("wordjob", (out_path, plan["word"])))
 
+                # 译文已经落盘，让界面切预览过去。放在这里而不是整份收尾之后：
+                # 后面还有计量校验、复核摘要、标注版、预览图十几步，任一步出问题
+                # 都不该影响「让用户先看见译文」这件事。
+                self.msg_q.put(("preview", out_path))
+
                 # 复核还有没解决的问题：v1.0.9 起**不再拦文件**，文件照常生成，
                 # 这里把清单完整打出来，让用户知道哪几处要自己看。
                 # 早先的做法是「不过就不出文件」，实际用下来很糟 ——
@@ -2841,6 +3271,12 @@ class App(ExcelSheetMixin, GlassWindow):
                                  b=stats.get("targets", 0),
                                  c=stats.get("paragraphs", 0),
                                  d=stats.get("image_texts", 0)), "ok")))
+                if runlog:
+                    runlog.note_task(
+                        上次统计={"已译": stats.get("translated", 0),
+                                 "目标": stats.get("targets", 0),
+                                 "位图内文字": stats.get("image_texts", 0),
+                                 "未译": stats.get("failed", 0)})
                 # 复核结果要单独交代一句：用户得能确认「这份是核过才出的」，
                 # 而不是又要自己翻一遍文件去找空白块
                 if review is not None:
@@ -3023,6 +3459,11 @@ class App(ExcelSheetMixin, GlassWindow):
                 self.msg_q.put(("dequeue", path))
 
         except Exception:
+            # 这里是最需要留痕的地方：整轮转换的外层兜底，吞掉之后
+            # 界面上只有一行红字，客户把窗口一关就什么都不剩了。
+            if runlog:
+                runlog.exception("转换过程中抛出异常（当前文件：%s）",
+                                 (runlog.SESSION.get("task") or {}).get("当前文件", "?"))
             self.msg_q.put(("log", (T("转换出错：") + "\n" + traceback.format_exc(), "err")))
         finally:
             st = self.translator.stats

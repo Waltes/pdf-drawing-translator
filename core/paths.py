@@ -234,3 +234,14 @@ def config_backup_file():
     AI 模型名都在里面）。
     """
     return os.path.join(os.path.dirname(DATA_DIR), "config.bak.json")
+
+
+# 运行日志目录。刻意放在 data 的**同级**，不放进 data 里面：
+# 安装器卸载时问的是「术语库和翻译缓存要不要一起删」，删的是 data 子目录。
+# 日志若也躺在里面，用户勾了那一下，出问题要用的排查材料就一起没了 ——
+# 而这恰恰是最需要保留的东西。和 apikey.dat 同样的道理。
+LOG_DIR = os.path.join(os.path.dirname(DATA_DIR), "logs")
+
+# 「报告问题」生成的诊断包放这里。同样不进 data：那是用户主动清理的范畴。
+# 不直接丢桌面：桌面被一堆「报告_20261208_2231.zip」占满，比不给还烦。
+FEEDBACK_DIR = os.path.join(os.path.dirname(DATA_DIR), "feedback")

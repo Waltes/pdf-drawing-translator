@@ -49,6 +49,15 @@ def rebuild(app, scale, w_phys, h_phys):
     所以必须销毁整棵控件树重来一次，这跟设置里改字号走的是同一条路径。
     """
     app.theme.scale = scale
+    # 预览面板自带一条渲染线程和一个 after 轮询，Tk 递归销毁子控件时
+    # Python 侧的 destroy 不会被调到。这里显式收掉，否则每 rebuild 一次
+    # 就多留一条线程对着已消失的控件空转。
+    if getattr(app, "preview", None) is not None:
+        try:
+            app.preview.destroy()
+        except Exception:
+            pass
+        app.preview = None
     for ch in list(app.win.winfo_children()):
         # 设置窗口是 Toplevel，不能跟着销毁
         if isinstance(ch, tk.Toplevel):
