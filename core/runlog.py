@@ -28,6 +28,7 @@ import os
 import re
 import sys
 import threading
+import time
 import traceback
 
 from . import paths
@@ -57,6 +58,14 @@ logger = logging.getLogger("pdfdt")
 _memory = collections.deque(maxlen=MEMORY_LINES)
 _ready = False
 _setup_lock = threading.Lock()
+
+# 写盘出过故障吗。只用于在报告包里提醒一句「这次的日志不全」——
+# 宁可承认日志缺了，也不能让客户拿着半份日志当完整证据。
+_file_broken = False
+
+# 轮转失败但降级成功（日志还在，只是没按天分文件）。跟上面分开记：
+# 前者是「缺行」，后者只是「归档方式变了」，提示的口径不一样。
+_rollover_blocked = False
 
 # 本次运行的上下文。报错包要带这些东西才能复现：
 # 版本、系统、配置摘要、当前/最近一次任务的关键参数。
@@ -118,9 +127,26 @@ class _GuardedFileHandler(logging.handlers.TimedRotatingFileHandler):
 
     TimedRotatingFileHandler 只在午夜轮转，一份图纸跑出几百万行日志的话，
     白天就先把盘写满了。所以每次 emit 前看一眼大小，超限就手动 rollover。
+
+    为什么要自己接管轮转失败（2026-12-09 实测踩到）
+    ------------------------------------------------
+    轮转的做法是把 `run.log` 改名成 `run.log.2026-12-08`。可用户同时跑了
+    两个实例时（点了没反应又双击一次、或旧版窗口开着就装了新版），另一个
+    进程正持有这个文件，改名一定失败：`WinError 32 另一个程序正在使用此文件`。
+
+    这时 logging 内部会把异常转成 `handleError()`，往 stderr 打一大段
+    `--- Logging error ---` 堆栈，然后**这一条日志就丢了**；更糟的是
+    `doRollover` 中途退出，句柄已关闭、轮转时间没往前推，于是**此后每一条
+    都再失败一次**，整个会话的日志全部消失。打包版是窗口程序，没有 stderr，
+    客户看不到任何提示，只会觉得「报告问题」发过来的包里怎么什么都没有。
+
+    所以这里做两件事：轮转失败就继续往原文件追加（两个实例交错写，靠时间戳
+    和会话号区分，总比全部丢掉强），并且不让失败往 stderr 喷。
     """
 
     def emit(self, record):
+        # 白天就写超限的话先自己切一次。doRollover 已经做成「失败也能活」，
+        # 这里兜异常只是为了「写日志绝不影响主流程」这条底线
         try:
             if (self.stream is not None
                     and self.stream.tell() > MAX_BYTES):
@@ -132,6 +158,65 @@ class _GuardedFileHandler(logging.handlers.TimedRotatingFileHandler):
         except Exception:
             # 磁盘满、文件被占用、权限没了 —— 写日志本身绝不能把程序搞崩
             pass
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError:
+            # 只接 OSError：改名/删旧备份失败是环境问题，可以降级；
+            # 其它异常（代码写错了）要让它们照常暴露，别一起吞掉
+            self._survive_busy_file()
+
+    def _survive_busy_file(self):
+        """轮转失败：不轮转了，回到「继续写原文件」的可用状态。"""
+        global _rollover_blocked
+        # doRollover 一进场就把 stream 关了，这里必须重开，
+        # 否则后面的 emit 全写进 None，等于日志彻底停摆
+        try:
+            if self.stream:
+                self.stream.close()
+        except Exception:
+            pass
+        self.stream = None
+        try:
+            self.stream = self._open()
+        except Exception:
+            # 连追加都打不开（文件被独占/磁盘满/权限没了）：内存里还有，
+            # 界面和诊断包仍能用，只是不再落盘
+            self.stream = None
+        if self.stream is not None and not _rollover_blocked:
+            _rollover_blocked = True
+            try:
+                _memory.append(
+                    "（日志轮转被另一个实例占用，本次继续写入原文件，"
+                    "记录完整但未按天归档）")
+            except Exception:
+                pass
+        # 把下次轮转推到下一个点。不推的话每一行都会再试一次改名，
+        # 每行都要付一次「失败 + 关句柄 + 重开」的代价
+        try:
+            self.rolloverAt = self.computeRollover(int(time.time()))
+        except Exception:
+            self.rolloverAt = int(time.time()) + 86400
+
+    def handleError(self, record):
+        """
+        写盘失败的收尾。故意不调父类实现。
+
+        父类会往 stderr 打整段堆栈 —— windowed 打包版没有 stderr，打了也没人
+        看见，却把失败伪装成「程序有问题」。这里只在内存队列记一行，
+        「报告问题」时能带出来，让人知道这份日志是不完整的。
+        """
+        global _file_broken
+        first = not _file_broken
+        _file_broken = True
+        if first:
+            try:
+                _memory.append(
+                    "（日志写盘失败：本会话的记录可能不完整，"
+                    "原因多为另一个实例正占用日志文件）")
+            except Exception:
+                pass
 
 
 def _prune_old(log_dir):
@@ -286,6 +371,15 @@ def session_text():
     out = []
     for k in ("session_id", "started", "version", "edition"):
         out.append("%s: %s" % (k, SESSION.get(k) or ""))
+    # 日志写盘出过故障时先说清楚，别让人把残缺日志当完整证据
+    if _file_broken:
+        out.append("")
+        out.append("注意：本次会话有日志未能写入磁盘，下面的记录可能不完整"
+                   "（多为另一个实例占用了日志文件）。")
+    elif _rollover_blocked:
+        out.append("")
+        out.append("注意：日志轮转被另一个实例占用，本次记录继续写在同一个"
+                   "文件里，内容完整但未按天归档。")
     task = SESSION.get("task") or {}
     if task:
         out.append("")

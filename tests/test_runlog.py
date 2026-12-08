@@ -6,10 +6,15 @@
 在单元测试里读真实 %APPDATA% 会把测试绑死在某一台机器上。
 """
 
+import contextlib
+import io
+import logging
+import logging.handlers
 import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -153,6 +158,159 @@ class TestSetupWritesFile(unittest.TestCase):
 
     def test_memory_also_has_it(self):
         self.assertIn("marker-abc-123", runlog.recent())
+
+
+class _BusyRolloverHandler(runlog._GuardedFileHandler):
+    """把改名动作改成「必然失败」，模拟另一个实例正持有日志文件。
+
+    为什么不真的开第二个进程去锁文件：Windows 上跨进程锁的行为受共享模式
+    影响，测起来依赖环境；而失败点是确定的 —— `rotate()` 抛 WinError 32。
+    在这里注入同一个异常，测的就是那条降级路径。
+    """
+
+    def rotate(self, source, dest):
+        raise PermissionError(32, "另一个程序正在使用此文件", source)
+
+
+class _NaiveRolloverHandler(logging.handlers.TimedRotatingFileHandler):
+    """修复前的样子：不覆盖 doRollover，改名失败就丢日志。只用于反证。"""
+
+    def rotate(self, source, dest):
+        raise PermissionError(32, "另一个程序正在使用此文件", source)
+
+
+class TestBusyFileRollover(unittest.TestCase):
+    """
+    日志文件被另一个实例占着时，轮转失败不能把整段日志吞掉。
+
+    2026-12-09 实测踩到：机器上同时跑着旧版窗口，新版启动时正是跨天、
+    handler 要把 run.log 改名成 run.log.2026-12-08，改名失败（WinError 32），
+    之后每条日志都再失败一次 —— 那个会话的日志一条都没落盘，而窗口版没有
+    stderr，客户看不到任何提示。
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pdflogbusy")
+        self.path = os.path.join(self.tmp, "run.log")
+        self._old_broken = runlog._file_broken
+        self._old_blocked = runlog._rollover_blocked
+        runlog._file_broken = False
+        runlog._rollover_blocked = False
+
+    def tearDown(self):
+        runlog._file_broken = self._old_broken
+        runlog._rollover_blocked = self._old_blocked
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _emit_after_rollover_failure(self, handler):
+        """把轮转时间设成过去 → emit 必然先走一次 doRollover。"""
+        handler.setFormatter(logging.Formatter(runlog.FMT, runlog.DATEFMT))
+        handler.rolloverAt = 0
+        rec = logging.LogRecord("pdfdt", logging.INFO, __file__, 1,
+                                "退一步就看不见的这行", None, None)
+        handler.emit(rec)
+        handler.flush()
+
+    def _read(self):
+        with open(self.path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    def test_log_still_written_when_rename_fails(self):
+        h = _BusyRolloverHandler(self.path, when="midnight", backupCount=3,
+                                 encoding="utf-8", delay=False)
+        self._emit_after_rollover_failure(h)
+        try:
+            self.assertIn("退一步就看不见的这行", self._read())
+        finally:
+            h.close()
+
+    def test_no_traceback_on_stderr(self):
+        """不能再往 stderr 喷 --- Logging error ---。窗口版没有 stderr。"""
+        buf = io.StringIO()
+        h = _BusyRolloverHandler(self.path, when="midnight", backupCount=3,
+                                 encoding="utf-8", delay=False)
+        try:
+            with contextlib.redirect_stderr(buf):
+                self._emit_after_rollover_failure(h)
+        finally:
+            h.close()
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_broken_flag_and_hint(self):
+        """轮转被占这件事要能被报告包带出来，不能悄悄少几行。"""
+        h = _BusyRolloverHandler(self.path, when="midnight", backupCount=3,
+                                 encoding="utf-8", delay=False)
+        try:
+            self.assertFalse(runlog._rollover_blocked)
+            self._emit_after_rollover_failure(h)
+            self.assertTrue(runlog._rollover_blocked)
+            # 降级成功时日志是完整的，口径要说「未按天归档」而不是「不完整」
+            self.assertIn("轮转", runlog.session_text())
+        finally:
+            h.close()
+
+    def test_write_failure_marks_incomplete(self):
+        """连追加都打不开才叫「不完整」：这时必须明说日志缺行。"""
+        class _DeadHandler(runlog._GuardedFileHandler):
+            def rotate(self, source, dest):
+                raise PermissionError(32, "另一个程序正在使用此文件", source)
+
+            def _open(self):
+                raise PermissionError(13, "拒绝访问", self.baseFilename)
+
+        # delay=True：构造时不就开文件（否则这次就死在构造里了），
+        # 让失败发生在轮转之后的「重开」那一步 —— 那才是要测的位置
+        h = _DeadHandler(self.path, when="midnight", backupCount=3,
+                         encoding="utf-8", delay=True)
+        try:
+            self._emit_after_rollover_failure(h)
+            self.assertTrue(runlog._file_broken)
+            self.assertIn("不完整", runlog.session_text())
+        finally:
+            h.close()
+
+    def test_rollover_time_moves_on(self):
+        """失败后要把下次轮转时间往前推，否则每写一行都再试一次改名。"""
+        h = _BusyRolloverHandler(self.path, when="midnight", backupCount=3,
+                                 encoding="utf-8", delay=False)
+        try:
+            self._emit_after_rollover_failure(h)
+            self.assertGreater(h.rolloverAt, int(time.time()) - 60)
+        finally:
+            h.close()
+
+    def test_later_lines_still_written(self):
+        """降级之后每一行都还能写，不是只有第一行侥幸成功。"""
+        h = _BusyRolloverHandler(self.path, when="midnight", backupCount=3,
+                                 encoding="utf-8", delay=False)
+        try:
+            h.setFormatter(logging.Formatter(runlog.FMT, runlog.DATEFMT))
+            h.rolloverAt = 0
+            for i in range(5):
+                h.emit(logging.LogRecord("pdfdt", logging.INFO, __file__, 1,
+                                         "第%d行" % i, None, None))
+            h.flush()
+            txt = self._read()
+            for i in range(5):
+                self.assertIn("第%d行" % i, txt)
+        finally:
+            h.close()
+
+    def test_old_behaviour_really_loses_the_line(self):
+        """
+        反证：不覆盖 doRollover 就会丢这一行。
+
+        没有这条，上面五个用例只是在证明「我们的代码能跑」，证明不了
+        「原来的样子是坏的」。这里让父类实现去撞同一个失败，断言那行没了。
+        """
+        h = _NaiveRolloverHandler(self.path, when="midnight", backupCount=3,
+                                  encoding="utf-8", delay=False)
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                self._emit_after_rollover_failure(h)
+            self.assertNotIn("退一步就看不见的这行", self._read())
+        finally:
+            h.close()
 
 
 if __name__ == "__main__":
