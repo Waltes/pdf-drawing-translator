@@ -696,7 +696,8 @@ class SettingsDialog:
         tabs = tk.Frame(self.win, bg=GLASS_TINT)
         tabs.pack(fill="x", padx=t.px(20), pady=(0, t.px(8)))
         self._tab_btns = {}
-        for key, label in (("api", T("AI 接口")), ("look", T("外观"))):
+        for key, label in (("api", T("AI 接口")), ("look", T("外观")),
+                           ("fb", T("问题反馈"))):
             b = RoundButton(tabs, t, label, kind="ghost", height=32, width=96,
                             command=lambda k=key: self._show_tab(k))
             b.pack(side="left", padx=(0, t.px(8)))
@@ -717,8 +718,10 @@ class SettingsDialog:
 
         self.page_api = tk.Frame(self.page_host, bg=GLASS_TINT)
         self.page_look = tk.Frame(self.page_host, bg=GLASS_TINT)
+        self.page_fb = tk.Frame(self.page_host, bg=GLASS_TINT)
         self._build_api(self.page_api)
         self._build_look(self.page_look)
+        self._build_fb(self.page_fb)
         self._show_tab("api")
 
     def _fit_height(self):
@@ -739,8 +742,11 @@ class SettingsDialog:
         try:
             self.win.update_idletasks()
             pad = t.px(18) * 2 + t.px(14)      # 卡片内边距 + 投影余量
+            # 三页取最高的那个。少算一页，切到那页时内容会被卡片下沿裁掉
             body = max(self._card_api.body.winfo_reqheight(),
-                       self._card_look.body.winfo_reqheight())
+                       self._card_look.body.winfo_reqheight(),
+                       getattr(self, "_card_fb", None).body.winfo_reqheight()
+                       if getattr(self, "_card_fb", None) is not None else 0)
             # 52 标题条 / 40 页签 / 10+14 页与动作条的外边距 / 36 动作条
             need = body + pad + t.px(52 + 40 + 10 + 14 + 36)
         except Exception:
@@ -791,15 +797,39 @@ class SettingsDialog:
         RoundButton(self.act_look, t, T("保存并关闭"), kind="primary", height=36,
                     width=120, command=self._save).pack(side="right")
 
+        # ---- 问题反馈页 ----
+        # 这一页只有一个输入框，不需要专属按钮，只留「保存并关闭」
+        self.act_fb = tk.Frame(self.actions, bg=GLASS_TINT)
+        RoundButton(self.act_fb, t, T("打开日志目录"), kind="ghost", height=36,
+                    width=120, command=self._open_log_dir).pack(side="left")
+        RoundButton(self.act_fb, t, T("保存并关闭"), kind="primary", height=36,
+                    width=120, command=self._save).pack(side="right")
+
+    def _open_log_dir(self):
+        """设置窗里也能直接打开日志目录（主界面底部那个按钮在窗口比较靠下）。"""
+        try:
+            from core import paths as _p
+            d = _p.LOG_DIR
+            if not os.path.isdir(d):
+                self._write(T("还没有写过日志文件。"))
+                return
+            os.startfile(d)
+        except Exception as exc:
+            self._write(i18n.fmt("打开失败：{e}", e=exc))
+
     def _show_tab(self, key):
         self._tab = key
-        for f in (self.page_api, self.page_look):
+        pages = {"api": self.page_api, "look": self.page_look,
+                 "fb": self.page_fb}
+        acts = {"api": self.act_api, "look": self.act_look, "fb": self.act_fb}
+        for f in pages.values():
             f.pack_forget()
-        (self.page_api if key == "api" else self.page_look).pack(fill="both", expand=True)
-        # 按钮跟着页签换：AI 页有测试连接和查询余额，外观页有恢复默认
-        for f in (self.act_api, self.act_look):
+        pages.get(key, self.page_api).pack(fill="both", expand=True)
+        # 按钮跟着页签换：AI 页有测试连接和查询余额，外观页有恢复默认，
+        # 反馈页不需要专门的按钮（保存并关闭各页共用）
+        for f in acts.values():
             f.pack_forget()
-        (self.act_api if key == "api" else self.act_look).pack(fill="x")
+        acts.get(key, self.act_api).pack(fill="x")
         # 选中的页签用主题色实心，未选中的是半透明。不加这一步两个页签
         # 长得一模一样，用户看不出自己在哪一页
         for k, b in self._tab_btns.items():
@@ -1083,6 +1113,63 @@ class SettingsDialog:
 
     def _toggle_key(self):
         self.ent_key.config(show="" if self.var_show.get() else "●")
+
+    # ---------------- 问题反馈页 ----------------
+    def _build_fb(self, parent):
+        """
+        问题反馈页：只有一个上传地址。
+
+        为什么单独开一页而不是塞进「外观」或「接口」：
+        这个地址决定的是「客户点一下报告问题，材料是自己发还是自动送到」。
+        能自动送的，客户会真去点；要自己找微信发文件的，多数就懒得报了 ——
+        而反馈量直接决定下一版改什么。
+
+        默认留空：不填就只在本地生成压缩包，绝不向外发任何东西。
+        一个会悄悄上传数据的翻译工具，客户单位的信息安全审查过不去。
+        """
+        t = self.theme
+        card = Card(parent, t, radius=14, padding=18)
+        card.pack(fill="both", expand=True)
+        self._card_fb = card
+        b = card.body
+
+        fb_cfg = load_config().get("feedback") or {}
+
+        tk.Label(b, text=T("问题反馈"), bg=CARD_BG, fg=TEXT, anchor="w",
+                 font=t.font(t.font_size + 1, bold=True)).pack(fill="x")
+        tk.Label(
+            b,
+            text=T("主界面右下角有「报告问题」。点它会把运行日志和本次参数打包，"
+                   "方便开发者查清哪一步出了问题。"),
+            bg=CARD_BG, fg=TEXT_DIM, justify="left", wraplength=t.px(560),
+            font=t.font(t.font_size - 1), anchor="w").pack(
+                fill="x", pady=(t.px(6), t.px(16)))
+
+        wrap = tk.Frame(b, bg=CARD_BG)
+        wrap.pack(fill="x")
+        tk.Label(wrap, text=T("上传地址"), bg=CARD_BG, fg=TEXT_DIM, anchor="w",
+                 width=10 if not i18n.is_en() else 14,
+                 font=t.font(t.font_size - 1)).pack(side="left")
+        self.ent_fb = tk.Entry(wrap, bg=CARD_BG_ALT, fg=TEXT,
+                               insertbackground=t.accent, relief="flat", bd=0,
+                               font=t.font(t.font_size), highlightthickness=1,
+                               highlightbackground=BORDER, highlightcolor=t.accent)
+        self.ent_fb.insert(0, fb_cfg.get("upload_url") or "")
+        self.ent_fb.pack(side="left", fill="x", expand=True, ipady=t.px(4))
+
+        notes = (
+            T("留空（默认）：压缩包只存在你自己电脑上，不会向任何地方发送数据。"),
+            T("填了地址：点「报告问题」后会把这个压缩包上传到你填的那个地址，"
+              "界面上会显示「正在上传到…」。"),
+            T("日志里的 AI 接口密钥在打包时已自动打码；图纸文件默认不打包，"
+              "要带必须手动勾选。"),
+        )
+        for i, n in enumerate(notes):
+            tk.Label(b, text=("· " if i else "· ") + n, bg=CARD_BG,
+                     fg=TEXT_FAINT if i != 1 else TEXT_DIM,
+                     justify="left", wraplength=t.px(560),
+                     font=t.font(t.font_size - 2), anchor="w").pack(
+                         fill="x", pady=(t.px(10), 0))
 
     # ---------------- 外观页 ----------------
     def _build_look(self, parent):
@@ -1487,6 +1574,11 @@ class SettingsDialog:
         cfg = load_config()
         cfg["llm"] = self.llm_cfg
         cfg["ui"] = self.ui_cfg
+        # 问题反馈的上传地址。只在输入框存在时写回 —— 老界面（或反馈组件
+        # 没加载起来）没有这个控件，写一个 None 进去，下次读的时候
+        # `cfg.get("feedback") or {}` 会把整个键当成假值，配置被静默清掉。
+        if getattr(self, "ent_fb", None) is not None:
+            cfg["feedback"] = {"upload_url": self.ent_fb.get().strip()}
         # 旧版本存过的 xlsx_font 已作废：字体固定，保存时顺手清掉这个死键
         cfg.pop("xlsx_font", None)
         # Word 自动导出开关。只在开关控件存在时才写回去 ——
