@@ -1576,27 +1576,63 @@ def analyze_pdf(path):
     chars = 0
     images = 0
     paths = 0            # 矢量路径总数：用来区分「转曲的文字」和「真的空白页」
+    # 逐页留档。整份累加会互相抵消：一份图纸里只要有一页是位图（附表、
+    # 扫描封面、插图），images 就不是 0，整份文件被当成「扫描件」，
+    # 另外十页转曲图纸一条都翻不出来 —— 2026-12-08 客户那份 11 页护栏图纸
+    # 就是这么废掉的（第 10 页 6 张位图 + 10 个字符，第 1~9、11 页全转曲）。
+    per_page_stats = []
     for page in doc:
-        chars += len(re.sub(r"\s", "", page.get_text() or ""))
+        pg_chars = len(re.sub(r"\s", "", page.get_text() or ""))
         try:
-            images += len(page.get_images())
+            pg_images = len(page.get_images())
         except Exception:
-            pass
+            pg_images = 0
         try:
-            paths += len(page.get_drawings())
+            pg_paths = len(page.get_drawings())
         except Exception:
-            pass
+            pg_paths = 0
+        chars += pg_chars
+        images += pg_images
+        paths += pg_paths
+        per_page_stats.append((pg_chars, pg_images, pg_paths))
     doc.close()
+
+    def _is_traced(ch, im, pa):
+        """这一页是不是转曲页：几乎没有文字、没有位图、但矢量路径很多。
+
+        三条一起判才算，缺一条就会误伤：正常页有文字，扫描页有位图，
+        空白页路径少。路径下限 20 是原来定的，纯图框页打不到。
+        """
+        return ch < 20 and im == 0 and pa >= 20
+
+    def _is_scan(ch, im):
+        """这一页是不是扫描/位图页：几乎没有文字但有位图。"""
+        return ch < 20 and im > 0
+
+    traced_pages = [i for i, (ch, im, pa) in enumerate(per_page_stats)
+                    if _is_traced(ch, im, pa)]
+    scan_pages = [i for i, (ch, im, _pa) in enumerate(per_page_stats)
+                  if _is_scan(ch, im)]
 
     per_page = chars / pages if pages else 0
     # 每页不到 20 个字符、又存在图片，基本可以断定是扫描件
     scan_like = pages > 0 and per_page < 20 and images > 0
-    # 转曲：几乎没有可提取的文字、一张位图都没有，但页面上有大量矢量路径。
-    # 平均每页 20 条以上才判，纯边框的空页或封面不会被误判。
-    traced = (pages > 0 and per_page < 20 and images == 0
-              and paths / pages >= 20)
+    traced = False
+    if pages > 0:
+        density = paths / pages
+        if per_page < 20 and density >= 20:
+            # 整份几乎没有可选中文字、矢量路径又密：不管其中夹了几页位图，
+            # 主体就是转曲图纸。位图那几页交给常规位图 OCR，见 process_pdf
+            # 的 traced_pages 参数。
+            traced = True
+        else:
+            # 文字正常但夹着若干转曲页（说明页、附表常这样导出）：
+            # 至少三成页是转曲才拦，一页纯图框的图纸不该被打成转曲。
+            need = max(1, int(round(pages * 0.3)))
+            traced = len(traced_pages) >= need
     return {"pages": pages, "chars": chars, "images": images,
-            "paths": paths, "scan_like": scan_like, "traced": traced}
+            "paths": paths, "scan_like": scan_like, "traced": traced,
+            "traced_pages": traced_pages, "scan_pages": scan_pages}
 
 
 # ---------------------------------------------------------------------------
@@ -2012,9 +2048,9 @@ def _review_with_retries(doc, marks, stat, fixes, hint_obj, dst_hint,
 def process_pdf(src_path, dst_path, translate_fn, progress=None,
                 render_preview=True, translate_batch=None, scan_images=True,
                 stats_out=None, annotate_path=None, unit_mode=UNIT_METRIC,
-                ocr_full_pages=False, verify=True, dst_lang=None,
-                reviewer=None, detect_outlined=True, doc_type=DOC_DRAWING,
-                policy=None, src_lang=None):
+                ocr_full_pages=False, traced_pages=None, verify=True,
+                dst_lang=None, reviewer=None, detect_outlined=True,
+                doc_type=DOC_DRAWING, policy=None, src_lang=None):
     """
     处理整份 PDF。
     translate_fn(text, lang) -> str      逐条翻译（兼容旧用法）
@@ -2041,6 +2077,12 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
                                          一个区域都找不到，只能整页渲染后识别。
                                          代价是慢（每页数秒）且覆盖原字时可能
                                          压到穿过的线框，属于有损方案。
+    traced_pages                         哪几页是转曲页（0 起算，analyze_pdf 给）。
+                                         传了它，整页 OCR 只对这些页生效 ——
+                                         一份图纸里夹着扫描页/位图页时，那些页
+                                         仍走常规位图 OCR，不会被整页 OCR 重涂一遍。
+                                         不传（None）时按 ocr_full_pages 全页生效，
+                                         兼容老调用方。
     verify                               落盘前整份复核（core/review.py），
                                          不过关就打回定向重译，重译后复审。
                                          最多 _MAX_REVIEW_ROUNDS 轮。
@@ -2138,6 +2180,11 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
 
     for page_no in range(total):
         page = doc[page_no]
+        # 这一页要不要整页当位图 OCR。
+        # 给了 traced_pages 就只打那几页：一份图纸里混着扫描页时，扫描页
+        # 本身有位图、走常规位图 OCR 更干净，整页重涂反而把图框线一起盖掉。
+        page_full_ocr = bool(ocr_full_pages) and (
+            traced_pages is None or page_no in traced_pages)
         # 告诉翻译器当前在第几页。翻译器只在出口校验计量数据时用它记页码，
         # 好让「数据校验清单」能指到具体页，用户改图时不用满文件搜。
         # 用 try 包住：translate_fn 也可能是个普通函数（老用法），没有这个属性。
@@ -2449,7 +2496,7 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
             n_rep, n_mark, n_fix = len(all_report), len(marks), len(fixes)
             n_img = image_text.process_page_images(
                 page, translate_fn, used, all_report, translate_batch,
-                untranslated=img_misses, force_full=ocr_full_pages,
+                untranslated=img_misses, force_full=page_full_ocr,
                 write_marks=marks, fixes=fixes)
             # 图片层不知道自己处理的是第几页，这里统一补页码
             for i in range(n_rep, len(all_report)):
@@ -2488,7 +2535,7 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
         # 页眉那行 RFQ 被改写成「RFQ-DES围栏底座重量18.14kg（修订C）」，
         # 就压在英文译文上面。目标语不是中文时，图上原有的英文本来就是
         # 对的，没有可改的东西。
-        if detect_outlined and not ocr_full_pages and doc_lang == "zh":
+        if detect_outlined and not page_full_ocr and doc_lang == "zh":
             done = 0
             left = []
             try:

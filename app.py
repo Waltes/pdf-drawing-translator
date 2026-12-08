@@ -2690,20 +2690,32 @@ class App(ExcelSheetMixin, GlassWindow):
                 self.msg_q.put(("log", (
                     i18n.fmt("   共 {p} 页 · 可提取文字 {c} 个字符 · 位图 {i} 张",
                              p=info["pages"], c=info["chars"], i=info["images"]), "dim")))
-                if info["scan_like"]:
+                if info["scan_like"] and not info["traced"]:
                     self.msg_q.put(("log", (
                         T("   注意：这份文件几乎没有可选中的文字（疑似扫描件），"
                           "将只依赖位图 OCR，效果可能有限。"), "warn")))
 
-                # 文字已转成曲线：既没有文字层也没有位图，常规流程一条都翻不出来。
+                # 文字已转成曲线：常规流程一条都翻不出来。
                 # 必须拦下来 —— 不拦的话会照常输出一份和原文几乎一样的「翻译版」，
                 # 用户以为成功了，实际一个字都没变（客户实际踩到过这个坑）。
+                #
+                # 判据必须是逐页的：2026-12-08 客户那份 11 页护栏图纸，
+                # 第 1~9、11 页全是转曲，只有第 10 页带 6 张位图。
+                # 按整份累加判「有没有位图」→ 认定不是转曲 → 走常规流程 →
+                # 十页一条都翻不出来，日志里只剩「曲线文字改不动」。
                 full_ocr = False
                 if info["traced"]:
+                    tp = info.get("traced_pages") or []
+                    shown = "、".join(str(i + 1) for i in tp[:8])
+                    if len(tp) > 8:
+                        shown += " 等"
                     self.msg_q.put(("log", (
-                        i18n.fmt("   这份 PDF 的文字已转成曲线（CAD 导出时勾了"
-                                 "「文字转曲」），提取不到可编辑文字，共 {c} 个字符。",
-                                 c=info["chars"]), "warn")))
+                        i18n.fmt("   这份 PDF 有 {n}/{p} 页的文字已转成曲线"
+                                 "（CAD 导出时勾了「文字转曲」），提取不到可编辑文字。",
+                                 n=len(tp), p=info["pages"]), "warn")))
+                    if tp:
+                        self.msg_q.put(("log", (
+                            i18n.fmt("   转曲页：第 {p} 页", p=shown), "dim")))
                     self.msg_q.put(("log", (
                         T("   直接翻译不会有任何变化。要拿到干净译文，"
                           "请让制图方重新导出带文字的 PDF。"), "warn")))
@@ -2715,11 +2727,13 @@ class App(ExcelSheetMixin, GlassWindow):
                         continue
                     if not self._ask_main(
                             T("文字已转成曲线"),
-                            T("这份 PDF 的文字是图形，没有可编辑的文字层，"
-                              "常规翻译不会有任何变化。\n\n"
-                              "是否用图像模式尝试：整页识别，盖掉原文再写译文？\n"
-                              "效果有限：字号会被压缩，个别位置可能压到线框。\n\n"
-                              "更好的办法是让制图方重新导出带文字的 PDF。")):
+                            i18n.fmt("这份 PDF 有 {n} 页的文字是图形，没有可编辑的"
+                                     "文字层，常规翻译不会有任何变化。\n\n"
+                                     "是否用图像模式尝试：把这 {n} 页整页识别，"
+                                     "盖掉原文再写译文？其余页照常规处理。\n"
+                                     "效果有限：字号会被压缩，个别位置可能压到线框。\n\n"
+                                     "更好的办法是让制图方重新导出带文字的 PDF。",
+                                     n=len(tp) or info["pages"])):
                         self.msg_q.put(("log", (T("   已跳过这份文件。"), "dim")))
                         continue
                     full_ocr = True
@@ -2771,6 +2785,9 @@ class App(ExcelSheetMixin, GlassWindow):
                                        unit_mode=mode,
                                        render_preview=False,
                                        ocr_full_pages=full_ocr,
+                                       # 只对真正转曲的那几页整页 OCR，
+                                       # 夹在中间的位图页仍走常规位图识别
+                                       traced_pages=info.get("traced_pages"),
                                        # 复核判「残留」和做语义抽查都要用到，
                                        # 显式传，别让引擎去猜 —— 猜错时
                                        # 残留检查会静默失效，等于这次复核白跑

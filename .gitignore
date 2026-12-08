@@ -132,3 +132,6 @@ _probe_cache_*.json
 _ocr_cache_*.json
 _ovf/
 _ovf_*.log
+
+# 打包前的旧 dist 备份（改名绕开删除校验用，别进仓库）
+_dist_prev_*/
