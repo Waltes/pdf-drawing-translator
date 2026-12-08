@@ -2133,6 +2133,13 @@ class App(ExcelSheetMixin, GlassWindow):
                             spacing1=t.px(10), spacing3=t.px(6))
 
         self._say(T("准备就绪。把 PDF 图纸拖进来，或点击上方区域选择文件。"), "dim")
+        # 状态条也在这里刷一次：apply_ui_config 重建界面时，原来只有它自己
+        # 调一次 refresh_strip，tools_test_layout.rebuild 那条路没调 ——
+        # 结果是截图里顶部状态卡一片空白，看着像控件坏了。
+        try:
+            self.refresh_strip()
+        except Exception:
+            pass
 
         # 控件建完、拿到各自的期望高度之后再分配，顺序不能提前
         self._fit_vertical()
