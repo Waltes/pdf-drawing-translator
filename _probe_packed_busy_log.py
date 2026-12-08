@@ -19,7 +19,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
 from core import paths as real_paths
 
-EXE = r"dist/PDF翻译工具DYNAMIC定制版/PDF翻译工具DYNAMIC定制版.exe"
+EXE = (sys.argv[1] if len(sys.argv) > 1
+       else r"dist/PDF翻译工具DYNAMIC定制版/PDF翻译工具DYNAMIC定制版.exe")
+print("被测 exe:", EXE)
 
 # 1) 从 exe 取 core.runlog 的 code object
 c = CArchiveReader(EXE)
