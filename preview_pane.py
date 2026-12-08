@@ -188,19 +188,25 @@ class PreviewPane(Card):
             return
         self._open(self._paths["src"], reset_page=True)
 
-    def set_output(self, path):
+    def set_output(self, path, activate=True):
         """
-        载入成品，并切过去显示。
+        载入成品。activate=False 只登记、不切画面。
 
-        翻完一份就直接跳到成品第 1 页 —— 用户此时最想看的就是「译出来什么样」，
-        让他自己去点「译文」是多一步操作，而且不一定知道该点。
+        为什么要这个开关：成品出炉时用户可能正在预览里翻原件看细节，
+        替他换掉画面等于把书抽走。但「不换画面」不等于「不载入」——
+        早先直接不载入，结果「译文」按钮一直是灰的、点了没反应，
+        底部还写着「译文已生成」，等于告诉用户有东西却打不开。
         """
         self._paths["dst"] = path
         self._btn_dst.set_enabled(bool(path))
-        if path:
-            self._mode = "dst"
-            self._sync_mode_buttons()
-            self._open(path, reset_page=True)
+        if not path:
+            return
+        if not activate:
+            # 只让「译文」可点。用户点了才走 set_mode("dst") 载入并停在同一页
+            return
+        self._mode = "dst"
+        self._sync_mode_buttons()
+        self._open(path, reset_page=True)
 
     def clear(self):
         self._paths = {"src": None, "dst": None}

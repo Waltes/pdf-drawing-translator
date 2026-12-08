@@ -852,6 +852,26 @@ def _covered_line_art(drawings, fill):
     return False
 
 
+def _make_space(page):
+    """
+    建这一页的占用图，并纠正「把零件当图框」的误判。
+
+    只有定制版（严格原位）需要这一步。理由是两版对「放不下」的处置不同：
+      定制版 —— 一路缩字号，缩到 3.5pt 还硬写，客户拿到的是看不见的字；
+      通用版 —— 判成放不下就保留原文、记未译，是保守但可解释的结果。
+    通用版 2026-12-08 定「不参与本次修改」，所以判定只在严格模式下放宽。
+    """
+    space = layout.PageSpace(page)
+    # 放宽只是一层改善，判错了绝不能把占用图一起丢掉 ——
+    # 丢了就是「不做任何空间检查」，两条标注会互相压上去，比字号小更糟。
+    try:
+        if edition.strict_layout() and layout.frame_looks_like_part(page, space.frame):
+            space.frame = pymupdf.Rect(page.rect)
+    except Exception:
+        pass                # 判不出来就维持原图框，等于没放宽
+    return space
+
+
 def rewrite_outlined(page, untranslated=None, write_marks=None, report=None):
     """
     把这一页的转曲文字就地改成中文。返回 (写成条数, 剩下的原文列表)。
@@ -1532,7 +1552,7 @@ def process_page_images(page, translate_fn, used_rects, report,
     # 只是重叠问题回来而已，不该让整页翻译失败。
     space = None
     try:
-        space = layout.PageSpace(page)
+        space = _make_space(page)
     except Exception:
         space = None
 
@@ -3399,6 +3419,11 @@ def paint_plans(page, plans, report=None):
     # 第二轮：写译文
     changed = 0
     for c, out, _fill, size, font, lines, *_rest in plans:
+        # 第七项 small：字号被压到下限（几乎看不见）仍照写的那几条。
+        # 必须带进报告 —— 宁可写小也不保留原文是定制版的硬要求，但
+        # 「写小到客户看不清」跟「成功」不是一回事，得留痕，不然只能靠
+        # 客户翻 PDF 才发现（2026-12-08 就是这种）。
+        small = bool(_rest[0]) if _rest else False
         if os.environ.get("PT_DEBUG_PAINT"):
             import sys as _sys
             _pl = _rest[1] if len(_rest) > 1 and _rest[1] is not None else c["rect"]
@@ -3458,7 +3483,7 @@ def paint_plans(page, plans, report=None):
                       font=font, fontsize=size)
             tw.write_text(page, color=color)
         if report is not None:
-            report.append((None, c["text"], out, False))
+            report.append((None, c["text"], out, small))
         changed += 1
 
     return changed
@@ -3483,7 +3508,7 @@ def rewrite_one(page, cand, out):
     """
     space = None
     try:
-        space = layout.PageSpace(page)
+        space = _make_space(page)
         # 原框马上要被涂掉重写，先从占用图里释放，否则探到的第一个障碍
         # 就是这条字自己，可用宽度恒为 0，只能一路缩字号
         space.release_many([cand["rect"]])

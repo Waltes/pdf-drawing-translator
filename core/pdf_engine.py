@@ -17,6 +17,7 @@ import unicodedata
 
 import pymupdf
 
+from . import edition
 from . import image_text
 from . import i18n
 from . import layout_policy
@@ -2136,7 +2137,11 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
             # 转曲文字（导出时被转成矢量轮廓）：文字层里没有，常规流程够不着。
             # outlined_fixed 是已经就地改成中文的条数；
             # outlined 是改不动、仍是原文的（对不上术语表、或框里压着线条）。
-            "outlined": [], "outlined_fixed": 0}
+            "outlined": [], "outlined_fixed": 0,
+            # 字号被压到下限仍照写的条目 [(页, 原文, 译文)]。
+            # 定制版「必须翻、不许保留原文」，所以这几处照样写；
+            # 但写出来小到看不见，得在未译清单里点名，不能当成功。
+            "small_text": []}
     # 写入记录 [{page, rect, out, src}]，供输出前的复核回读校验。
     # 擦除是不可逆的，只有写完再读回来才能证明「这里没有被擦成空白」。
     marks = []
@@ -2502,6 +2507,12 @@ def process_pdf(src_path, dst_path, translate_fn, progress=None,
             for i in range(n_rep, len(all_report)):
                 if all_report[i][0] is None:
                     all_report[i] = (page_no + 1,) + all_report[i][1:]
+                # 第四项 True = 字号被压到下限。只登记，不拦出图。
+                # 通用版不登记：2026-12-08 定「通用版不参与本次修改」，
+                # 它的报告内容保持原样。
+                if all_report[i][3] and edition.strict_layout():
+                    stat["small_text"].append(
+                        (all_report[i][0], all_report[i][1], all_report[i][2]))
             for i in range(n_mark, len(marks)):
                 if marks[i].get("page") is None:
                     marks[i]["page"] = page_no + 1

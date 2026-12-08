@@ -86,6 +86,44 @@ def _detect_frame(page):
     return pymupdf.Rect(best) if best else pymupdf.Rect(page.rect)
 
 
+def frame_looks_like_part(page, frame):
+    """
+    这条矩形像不像「图里的一个零件」，而不是图框。
+
+    为什么需要这一层：`_detect_frame` 取的是「面积最大的描边矩形」。
+    碰上单件详图（整页就一个零件，没有真正的图框），那个零件本身就是
+    面积最大的矩形，于是被当成图框 —— 框外的标注（尺寸、数量说明）
+    全部被判「越界」，`is_clear` 永远返回 False，字号一路缩到下限。
+    2026-12-08 客户截图那两行小到看不见的字就是这个（第 11 页白板）。
+
+    判据两条，**同时**成立才当零件（宁可漏判、不可错判 —— 错判等于把
+    整页当可写区，可能写进页边留白；漏判只是退回现在的坏行为）：
+      1. 框外还有「长而细」的描边 —— 尺寸线、引线都长这样。
+         图框的职责是把整幅图包在最外层，它外面不该再伸出去线。
+      2. 框里的描边图元少得可怜 —— 图框里装的是一整张图，不是一只零件。
+
+    为什么不用「贴页边」判：右边留白的真图框（实测第 6 页）一条边都不贴，
+    按贴边判会把它误判成零件。为什么不用「框外是否空白」：第 8 页框外
+    墨迹率 37.8%（框外就是图形），按空白判同样误伤。
+
+    这份 11 页图纸实测：第 11 页两条都命中（框外 2 条尺寸线、框内 1 个图元），
+    其余 10 页一条都不命中。
+    """
+    inside = 0
+    outside_lines = 0
+    for dr in page.get_drawings():
+        if not dr.get("color"):
+            continue
+        r = dr["rect"]
+        if frame.contains(r):
+            inside += 1
+            continue
+        # 长而细 = 尺寸线/引线；字形团块长宽接近，不会被算进来
+        if max(r.width, r.height) > 60 and min(r.width, r.height) < 3:
+            outside_lines += 1
+    return outside_lines > 0 and inside < 20
+
+
 class PageSpace:
     """
     一页的占用图。构造一次，查整页。

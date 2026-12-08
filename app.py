@@ -2942,10 +2942,16 @@ class App(ExcelSheetMixin, GlassWindow):
 
         用户如果正在预览里翻页看细节，就不动他的画面 —— 成品一出来就把
         页面换掉，等于正看着的书被人抽走。只在底部提示一句「已生成」。
+
+        注意「不动画面」只该管画面。早先这里直接 return，成品连登记都没做，
+        于是「译文」按钮一直是灰的、点了没反应（2026-12-08 客户反馈）——
+        底部明明写着已生成，却打不开。现在改成：照样载入、照样点亮按钮，
+        只不切画面；用户点「译文」时再切，且停在他原来那一页。
         """
         if self.preview is None or self.sheet != PDF_SHEET:
             return
         if self._preview_locked:
+            self.preview.set_output(path, activate=False)
             try:
                 self.lbl_foot.config(
                     text=i18n.fmt("译文已生成：{f}（预览保持在你正在看的位置）",
@@ -3456,6 +3462,10 @@ class App(ExcelSheetMixin, GlassWindow):
                 # 它们也是「没译的」，必须算进未译条数 —— 否则标题写着「共 0 条」，
                 # 图上却明明还有几行英文，这正是客户投诉过的那种自相矛盾。
                 outlined = stats.get("outlined") or []
+                # 字号被压到下限、几乎看不见但仍照写的那几条（定制版）。
+                # 和「未译」是两回事：这些位置有译文，只是小到读不出来；
+                # 不单独说，用户只会以为「翻得很干净」。
+                small = stats.get("small_text") or []
                 fixed_outline = stats.get("outlined_fixed") or 0
                 outline_total["fixed"] += fixed_outline
                 outline_total["left"] += len(outlined)
@@ -3501,6 +3511,18 @@ class App(ExcelSheetMixin, GlassWindow):
                             f.write("\n\n" + T("复核发现的位置：") + "\n")
                             for line in review.lines():
                                 f.write(line + "\n")
+                        # 字号偏小单独一节。它既不是「未译」也不是「译错」，
+                        # 但客户会看到图上有一行字小到读不出 —— 不说清楚，
+                        # 他会以为工具坏了重跑一遍，结果一模一样。
+                        if small:
+                            f.write("\n\n" + T(
+                                "字号偏小的位置：\n"
+                                "下面这些地方已经写上了译文，但原件的位置放不下、"
+                                "程序又不许保留原文，\n"
+                                "只能把字缩到很小。建议对照原图手工调整这一处。\n\n"))
+                            for pg, src_t, dst_t in small:
+                                f.write(i18n.fmt("第 {p} 页  {s} → {d}",
+                                                 p=pg, s=src_t, d=dst_t) + "\n")
                 except Exception:
                     pass
                 if outlined:
@@ -3523,6 +3545,19 @@ class App(ExcelSheetMixin, GlassWindow):
                         self.msg_q.put(("log", (
                             i18n.fmt("     …另有 {n} 处，清单见文件夹内「{f}」",
                                      n=len(miss) - 12,
+                                     f=os.path.basename(miss_file)), "warn")))
+                if small:
+                    self.msg_q.put(("log", (
+                        i18n.fmt("   ! {n} 处译文放不下，字号被缩得很小，"
+                                 "需要你手工核对：", n=len(small)), "warn")))
+                    for pg, src_t, dst_t in small[:6]:
+                        self.msg_q.put(("log", (
+                            i18n.fmt("     第{p}页：{s} → {d}",
+                                     p=pg, s=src_t[:30], d=dst_t[:30]), "warn")))
+                    if len(small) > 6:
+                        self.msg_q.put(("log", (
+                            i18n.fmt("     …另有 {n} 处，清单见文件夹内「{f}」",
+                                     n=len(small) - 6,
                                      f=os.path.basename(miss_file)), "warn")))
                 # ---- 计量数据校验结果 ----
                 # 这一步在图纸之外单独交代：换算对不对、有没有被程序改过数。
