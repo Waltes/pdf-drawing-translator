@@ -1,18 +1,23 @@
 """
-「报告问题」对话框：用户觉得这次翻译不对时，点一下把材料收齐。
+「报告问题」对话框：点一下，把这次的材料收齐并直接发出去。
 
-设计上有两条底线：
+设计上只有一条原则 —— **不给用户增加负担**。
 
-**第一，不能让用户裸奔。** 他并不知道该给我们什么。所以这里替他把该收的
-都列出来（日志、配置、未译清单），并且默认勾好 —— 让「什么都不懂」的人
-点两下也能交出一份能查的材料。
+原来的界面要求用户：写一段「哪里不对」、勾选带不带图纸、再自己找文件
+用微信发过来。结果是多数人懒得报，反馈量低到没法指导下一版改什么。
+现在的流程是：点「发送报告」→ 后台打包 → 自动发到内置的开发者邮箱。
+全程只有一次点击，描述可以不写（日志能说明大部分问题）。
 
-**第二，不能替用户做外发决定。** 图纸里有尺寸、结构、客户名。
-「附带图纸」默认不勾，勾选框旁边直接写明后果。悄悄替用户把商业文件
-发出去，是比译错十处更严重的事故。
+隐私上有两条不动的底线：
 
-问题描述框不做校验：用户写不写都能出包。硬要填字只会让人放弃反馈，
-而一条「就是不对」也比什么都没有强 —— 日志能说明大部分问题。
+**第一，图纸默认不带。** 图纸里有尺寸、结构、客户名，替用户做外发决定
+    是不可接受的。要带必须去设置里显式打开，且界面上写明后果。
+
+**第二，发出去之前必须打码。** API 密钥、token 都在 core/runlog.scrub 和
+    feedback._scrub_obj 里处理，别绕过它们自己拼内容。
+
+发送通道（邮件 / 上传地址）和收件人由 core/feedback.deliver 决定，
+这个文件只管界面和线程调度，不判断能不能发。
 """
 
 import os
@@ -21,11 +26,8 @@ import threading
 import tkinter as tk
 
 from core import feedback, runlog
-from ui_kit import CARD_BG, CARD_BG_ALT, GLASS_TINT, TEXT, TEXT_DIM, TEXT_FAINT
+from ui_kit import CARD_BG, GLASS_TINT, TEXT, TEXT_DIM, TEXT_FAINT
 from ui_kit import RoundButton, apply_round_region
-
-# 描述框的高度（行数）。够写三四句话，又不至于把窗口撑到屏幕外
-DESC_ROWS = 5
 
 # 打包结果轮询间隔。打包通常 1 秒内完成，80ms 的粒度用户感觉不到延迟
 POLL_MS = 80
@@ -42,7 +44,7 @@ class FeedbackDialog:
         self.stats = dict(stats or {})
         self.zip_path = None
         self._busy = False
-        # 打包/上传的结果都从这里回主线程，工作线程一律不碰 Tk
+        # 打包/投递的结果都从这里回主线程，工作线程一律不碰 Tk
         self._q = queue.Queue()
 
         t = self.theme
@@ -51,7 +53,7 @@ class FeedbackDialog:
         self.win.overrideredirect(True)
         self.win.configure(bg=GLASS_TINT)
         w = t.px(560)
-        h = t.px(470)
+        h = t.px(248)
         sw = self.win.winfo_screenwidth()
         sh = self.win.winfo_screenheight()
         self.win.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2,
@@ -83,80 +85,54 @@ class FeedbackDialog:
         # 标题行：左侧标题，右侧关闭
         head = tk.Frame(body, bg=CARD_BG)
         head.pack(fill="x")
-        tk.Label(head, text="报告翻译问题", bg=CARD_BG, fg=TEXT,
+        tk.Label(head, text="报告问题", bg=CARD_BG, fg=TEXT,
                  font=t.font(t.font_size + 2, bold=True)).pack(side="left")
         RoundButton(head, t, "×", kind="ghost", width=28, height=24,
                     font_size=t.font_size,
                     command=self._close).pack(side="right")
 
+        # 一句话说清「点下去会发生什么」，不再让用户填表
+        to = ""
+        try:
+            to = feedback.recipient(self.app.cfg)
+        except Exception:
+            pass
+        tip = ("点下方按钮，程序会把本次运行日志和参数打包，直接发给我们排查。"
+               "包里不含图纸 —— 尺寸、结构、客户名都不会出去。")
+        if not to:
+            tip = ("点下方按钮，程序会把本次运行日志和参数打包。"
+                   "这台机器还没配置发信通道，包会存在本机，可点「打开文件夹」取走。")
+        tk.Label(body, text=tip, bg=CARD_BG, fg=TEXT_DIM, justify="left",
+                 wraplength=t.px(500),
+                 font=t.font(t.font_size - 1)).pack(fill="x", pady=(t.px(10), 0))
+
+        # 把「发什么 / 不发什么」摆出来。用户对「自动往外发东西」天然警惕，
+        # 与其让他猜，不如一行写清；这两句也是出事时最容易解释的证据。
         tk.Label(body,
-                 text="把你这次遇到的翻译问题告诉我们。点下面的按钮，"
-                      "程序会把运行日志和本次参数打包，你直接把生成的压缩包"
-                      "发过来就行 —— 不用自己去翻目录、找文件。",
-                 bg=CARD_BG, fg=TEXT_DIM, justify="left", wraplength=t.px(500),
-                 font=t.font(t.font_size - 1)).pack(fill="x", pady=(t.px(8), 0))
+                 text="包含：运行日志 · 系统信息 · 本次参数（密钥已打码）\n"
+                      "不含：图纸、成品文件、截图",
+                 bg=CARD_BG, fg=TEXT_FAINT, justify="left", anchor="w",
+                 wraplength=t.px(500),
+                 font=t.font(t.font_size - 2)).pack(fill="x", pady=(t.px(8), 0))
 
-        # 描述框
-        tk.Label(body, text="这次是哪里不对？（可不填）", bg=CARD_BG,
-                 fg=TEXT_DIM, font=t.font(t.font_size - 1),
-                 anchor="w").pack(fill="x", pady=(t.px(12), t.px(4)))
-        wrap = tk.Frame(body, bg=CARD_BG_ALT)
-        wrap.pack(fill="x")
-        self.desc = tk.Text(wrap, height=DESC_ROWS, bg=CARD_BG_ALT, fg=TEXT,
-                            bd=0, relief="flat", highlightthickness=0,
-                            wrap="word", font=t.font(t.font_size - 1),
-                            padx=t.px(6), pady=t.px(6), insertbackground=TEXT)
-        self.desc.pack(fill="x")
-
-        # 勾选项
-        opt = tk.Frame(body, bg=CARD_BG)
-        opt.pack(fill="x", pady=(t.px(12), 0))
-
-        # 日志必带。做成勾上且灰掉：用户会问「那我不勾呢」——
-        # 不勾就没东西可查，这个功能本身也就没有意义了。
-        self.v_log = tk.BooleanVar(value=True)
-        cb = self._check(opt, "附带运行日志和本次参数（必需）", self.v_log)
-        cb.config(state="disabled")
-        tk.Label(opt, text="   日志里没有你的密钥 —— 发出去前会自动打码。",
-                 bg=CARD_BG, fg=TEXT_FAINT, font=t.font(t.font_size - 2),
-                 anchor="w").pack(fill="x", padx=t.px(20))
-
-        self.v_src = tk.BooleanVar(value=False)
-        self._check(opt, "附带本次翻译的原始图纸（%d 份）" % len(self.src_files),
-                    self.v_src)
-        tk.Label(opt,
-                 text="   注意：图纸里有尺寸、结构，可能还有客户名称。"
-                      "确认可以外发再勾。",
-                 bg=CARD_BG, fg=t.warn,
-                 font=t.font(t.font_size - 2), justify="left",
-                 wraplength=t.px(500), anchor="w").pack(fill="x", padx=t.px(20))
-        if not self.src_files:
-            self.v_src.set(False)
-
-        self.v_out = tk.BooleanVar(value=False)
-        self._check(opt, "附带本次翻译成品（%d 份）" % len(self.out_files),
-                    self.v_out)
-        if not self.out_files:
-            self.v_out.set(False)
-
-        # 结果提示行
+        # 结果提示行。成功/失败都只在这里出一句话，不弹二次窗口
         self.lbl_result = tk.Label(body, text="", bg=CARD_BG, fg=TEXT_DIM,
-                                   font=t.font(t.font_size - 2),
+                                   font=t.font(t.font_size - 1),
                                    justify="left", wraplength=t.px(500),
                                    anchor="w")
-        self.lbl_result.pack(fill="x", pady=(t.px(10), 0))
+        self.lbl_result.pack(fill="x", pady=(t.px(14), 0))
 
         # 底部按钮
         bar = tk.Frame(body, bg=CARD_BG)
         bar.pack(fill="x", side="bottom", pady=(t.px(12), 0))
-        self.btn_go = RoundButton(bar, t, "生成报告包", kind="primary",
+        self.btn_go = RoundButton(bar, t, "发送报告", kind="primary",
                                   height=38, width=140,
-                                  command=self._generate)
+                                  command=self._send)
         self.btn_go.pack(side="right")
         RoundButton(bar, t, "取消", kind="ghost", height=38, width=90,
                     command=self._close).pack(side="right", padx=(0, t.px(8)))
-        self.btn_open = RoundButton(bar, t, "打开所在文件夹", kind="ghost",
-                                    height=38, width=140,
+        self.btn_open = RoundButton(bar, t, "打开文件夹", kind="ghost",
+                                    height=38, width=124,
                                     command=self._open_folder)
         self.btn_open.pack(side="left")
         self.btn_open.set_enabled(False)
@@ -166,42 +142,18 @@ class FeedbackDialog:
         except Exception:
             self._poll_job = None
 
-    def _check(self, parent, text, var):
-        """勾选框。原生 Checkbutton 在深色底上会带一圈系统灰，只能手动压掉。"""
-        t = self.theme
-        cb = tk.Checkbutton(parent, text=text, variable=var, bg=CARD_BG,
-                            fg=TEXT, activebackground=CARD_BG,
-                            activeforeground=TEXT, selectcolor=CARD_BG_ALT,
-                            bd=0, highlightthickness=0, anchor="w",
-                            font=t.font(t.font_size - 1), cursor="hand2")
-        cb.pack(fill="x", pady=(t.px(6), 0))
-        return cb
-
     # ---------------------------------------------------------------- 动作
-    def _generate(self):
+    def _send(self):
         if self._busy:
             return
         self._busy = True
         self.btn_go.set_enabled(False)
-        self.btn_go.set_text("正在打包…")
-        self.lbl_result.config(text="", fg=TEXT_DIM)
+        self.btn_go.set_text("正在发送…")
+        self.lbl_result.config(text="正在打包并对日志脱敏…", fg=TEXT_DIM)
 
         # ---- 所有 Tk 状态必须在这里读掉，不能带进工作线程 ----
-        #
-        # 这条踩过：原来在 run() 里直接 self.v_src.get()，而 BooleanVar.get()
-        # 会去问 Tcl 解释器。从工作线程问 Tcl，Python 3.12+ 直接抛
-        # "main thread is not in main loop" —— 打好的包一个都出不来，
-        # 界面上只留一句空白。Tk 的单线程约束没有例外，变量也一样。
-        desc = ""
-        try:
-            desc = self.desc.get("1.0", "end-1c").strip()
-        except Exception:
-            pass
-        want_src = bool(self.v_src.get())
-        want_out = bool(self.v_out.get())
-
-        # 凑 report.json 里的「本次统计」。这些数字是最直接的线索：
-        # 「84/86 条已译」和「0/86」是两个完全不同的问题。
+        # BooleanVar.get() 会问 Tcl 解释器；从工作线程问 Tcl，Python 3.12+
+        # 直接抛 "main thread is not in main loop"。Tk 的单线程约束没有例外。
         extra = dict(self.stats)
         try:
             st = self.app.translator.stats
@@ -217,24 +169,35 @@ class FeedbackDialog:
             extra.setdefault("模型", getattr(self.app.translator.llm, "model", ""))
         except Exception:
             pass
+        cfg = None
+        try:
+            cfg = dict(self.app.cfg)
+        except Exception:
+            pass
 
-        # 打包本身要读几十兆日志、可能压缩 PDF，放后台线程做，
-        # 否则点下去窗口会僵住一两秒，用户会以为点坏了又点一次。
+        # 打包 + 发信都要读几十兆日志、可能压缩文件，放后台线程做。
         # 结果只走队列回主线程 —— 线程里碰任何 Tk 对象（包括 after）都不安全。
         def run():
             try:
                 zp, summary = feedback.build(
-                    desc=desc,
-                    src_files=self.src_files, out_files=self.out_files,
-                    include_source=want_src,
-                    include_output=want_out,
+                    desc="", src_files=self.src_files,
+                    out_files=self.out_files,
+                    # 图纸默认不带：用户点「报告问题」不等于同意把图纸外发
+                    include_source=bool(self.app.fb_include_docs()),
+                    include_output=False,
                     extra=extra)
-                self._q.put(("ok", zp, summary))
             except Exception as exc:
                 runlog.exception("生成诊断包失败")
                 self._q.put(("fail", exc, None))
+                return
+            try:
+                ok, note, channel = feedback.deliver(zp, cfg)
+            except Exception as exc:
+                runlog.exception("投递诊断包失败")
+                ok, note, channel = False, str(exc), "none"
+            self._q.put(("done", (zp, summary, ok, note, channel), None))
 
-        threading.Thread(target=run, name="feedback-build", daemon=True).start()
+        threading.Thread(target=run, name="feedback-send", daemon=True).start()
 
     def _poll(self):
         """主线程轮询打包结果。"""
@@ -245,15 +208,9 @@ class FeedbackDialog:
             return
         try:
             while True:
-                kind, a, b = self._q.get_nowait()
-                if kind == "ok":
-                    self._done(a, b)
-                elif kind == "upload":
-                    ok, note = a, b
-                    self.lbl_result.config(
-                        text="%s\n上传结果：%s" % (getattr(self, "_upload_msg", ""),
-                                                note),
-                        fg=TEXT if ok else self.theme.warn)
+                kind, a, _b = self._q.get_nowait()
+                if kind == "done":
+                    self._done(*a)
                 else:
                     self._fail(a)
         except queue.Empty:
@@ -265,49 +222,35 @@ class FeedbackDialog:
         except Exception:
             pass
 
-    def _done(self, zip_path, summary):
+    def _done(self, zip_path, summary, ok, note, channel):
         self._busy = False
         self.zip_path = zip_path
         self.btn_go.set_enabled(True)
-        self.btn_go.set_text("重新生成")
+        self.btn_go.set_text("再发一次")
         self.btn_open.set_enabled(True)
-        size_kb = (summary.get("zip_size") or 0) / 1024.0
-        # 路径直接复制到剪贴板：多数人是用微信发文件，能粘贴路径比手打强得多
+        # 路径放进剪贴板：发不出去时用户还要用微信传，能粘贴比手打强
         try:
             self.win.clipboard_clear()
             self.win.clipboard_append(zip_path)
         except Exception:
             pass
-        msg = ("已生成：%s\n（%.0f KB）\n路径已复制到剪贴板。"
-               "把它发给我就行 —— 压缩包别解压、别改名。"
-               % (zip_path, size_kb))
-        # 配置了上传地址就直接传，不配置就交给用户手动发
-        url = ""
-        try:
-            url = (self.app.cfg.get("feedback") or {}).get("upload_url") or ""
-        except Exception:
-            pass
-        if url:
-            msg += "\n正在上传到 %s …" % url
-            self.lbl_result.config(text=msg, fg=TEXT_DIM)
-            self._upload_msg = msg.split("\n正在上传")[0]
-
-            def up():
-                ok, note = feedback.upload(zip_path, url)
-                self._q.put(("upload", ok, note))
-
-            threading.Thread(target=up, name="feedback-upload",
-                             daemon=True).start()
+        if ok:
+            self.lbl_result.config(
+                text="已发送，谢谢。\n（日志已脱敏，不含图纸；路径也已复制到剪贴板）",
+                fg=TEXT)
         else:
-            self.lbl_result.config(text=msg, fg=TEXT)
+            self.lbl_result.config(
+                text="没能自动发出去：%s\n包已保存在本机，路径已复制到剪贴板；"
+                     "也可以点「打开文件夹」取走。" % note,
+                fg=self.theme.warn)
 
     def _fail(self, exc):
         self._busy = False
         self.btn_go.set_enabled(True)
-        self.btn_go.set_text("重新生成")
+        self.btn_go.set_text("重试")
         self.lbl_result.config(
-            text="打包失败：%s\n%s" % (exc, "可以把上面这行连同截图一起发过来。"),
-            fg=self.theme.err)
+            text="打包失败：%s\n可以点「打开文件夹」看看 logs 里有没有线索。"
+                 % exc, fg=self.theme.err)
 
     def _open_folder(self):
         if not self.zip_path:

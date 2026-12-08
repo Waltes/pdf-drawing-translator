@@ -82,9 +82,16 @@ def T(s):
     return i18n_en.EN.get(s, s)
 
 
-def fmt(s, **kw):
-    """带占位符的文案：fmt("共 {n} 页", n=3)。占位符统一用 {}，别用 %s"""
-    return T(s).format(**kw)
+def fmt(tpl, **kw):
+    """
+    带占位符的文案：fmt("共 {n} 页", n=3)。占位符统一用 {}，别用 %s
+
+    第一个形参特意不叫 s —— 模板里大量用 {s} 表示「原文」，
+    调用时 fmt("原文：{s}", s=src) 会和形参同名，Python 直接抛
+    TypeError: fmt() got multiple values for argument 's'。
+    这个坑在 1.3.16 里连炸三处（含整轮转换收尾），别再把名字改回去。
+    """
+    return T(tpl).format(**kw)
 
 
 def lang_label(code, ui_lang=None):

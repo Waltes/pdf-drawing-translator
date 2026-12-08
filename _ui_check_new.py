@@ -280,9 +280,10 @@ def main():
             time.sleep(0.3)
             shoot(a._fb_dlg.win, "_ui_new_feedback.png", factor)
             print("  已截图 _ui_new_feedback.png")
-            # 生成一份包，验证整条链路能跑通（日志/配置/清单都带上）
-            a._fb_dlg.desc.insert("1.0", "自检用：验证打包链路")
-            a._fb_dlg._generate()
+            # 1.3.17 起窗口只剩一个「发送报告」按钮：
+            # 没有描述框、没有勾选项，点下去就是打包 + 投递。
+            # 这里验的是「点一下能出包」，不再往 desc 里填字。
+            a._fb_dlg._send()
             for _ in range(60):
                 a.win.update()
                 time.sleep(0.1)

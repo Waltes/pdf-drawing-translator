@@ -2304,6 +2304,17 @@ def _plan_strict(c, out, font, want_ink, fill, space, untranslated):
     centered = (c.get("align") == "center")
     base_size = typography.size_for_ink(font, out, want_ink)
 
+    # 允许缩到多小：走全局可读下限（小字不少于 5.5pt，大字不少于原文四成），
+    # 不再单用 MIN_SIZE=3.5。
+    #
+    # 为什么改（客户 2026-12-08 的截图）：
+    #   第 1 页右下角「数量：1650个…」被压到 3.5pt，A3 纸上是一道灰线，
+    #   客户的原话是「原文字体很大，翻译以后几乎看不见了」。
+    #   3.5pt 这个值是早先「宁可写小也别留原文」时期的，后来通用版已经
+    #   改用 readable_floor（见 typography 里那段注释），严格排版这条路
+    #   一直没跟上，于是同一份文件里两套下限并存。
+    floor = typography.readable_floor(base_size)
+
     # 居中标题：先按宽度上限压字号，再按源框中心对齐。
     #
     # 为什么标题要单独处理（客户 2026-11-19 的原话「标题字体偏大，也没有居中」）：
@@ -2318,7 +2329,8 @@ def _plan_strict(c, out, font, want_ink, fill, space, untranslated):
         cap_w = r.width * typography.TITLE_W_MAX
         w0 = font.text_length(out, fontsize=base_size)
         if cap_w > 0 and w0 > cap_w:
-            base_size = max(typography.MIN_SIZE, base_size * cap_w / w0)
+            base_size = max(floor, base_size * cap_w / w0)
+            floor = typography.readable_floor(base_size)
     base = r.y1 - base_size * typography.DESCENDER      # 原基线
     cx = (r.x0 + r.x1) / 2.0                            # 源框中心
 
@@ -2339,15 +2351,17 @@ def _plan_strict(c, out, font, want_ink, fill, space, untranslated):
             if space.is_clear(box, ignore=fill):
                 space.reserve(box)
                 return (c, out, fill, size, font, None, False, box)
-            if size * 0.9 < typography.MIN_SIZE:
+            if size * 0.9 < floor:
                 break
             size *= 0.9
         # 压到最小也躲不开障碍：仍然按中心写，如实记一笔偏小
-        width = font.text_length(out, fontsize=typography.MIN_SIZE)
-        b = r.y1 - typography.MIN_SIZE * typography.DESCENDER
-        box = _box_from(cx - width / 2.0, b, typography.MIN_SIZE, width, 1)
+        width = font.text_length(out, fontsize=floor)
+        b = r.y1 - floor * typography.DESCENDER
+        box = _box_from(cx - width / 2.0, b, floor, width, 1)
         space.reserve(box)
-        return (c, out, fill, typography.MIN_SIZE, font, None, True, box)
+        # 返回的字号必须和上面算框用的 floor 一致：两处取不同的值，
+        # 框按 5.5pt 占位、字却画 3.5pt，后面的条目会被这块空位挡掉
+        return (c, out, fill, floor, font, None, True, box)
 
     # 这一条往右还有多少空地：以译文实际占的高度带为准，不是以原框为准 ——
     # 英文的字面高度和中文不一样，用原框高度去探，探出来的边界会偏。
@@ -2390,8 +2404,8 @@ def _plan_strict(c, out, font, want_ink, fill, space, untranslated):
                     if space.is_clear(cand, ignore=fill):
                         return size, lines, cand
             # 5) 缩一档重来。0.85 是有意的：一档缩太多，同一页里几条需要缩的
-            #    会长得明显不一样；缩到 3.5pt 以下就停，再小印不出来
-            if size * 0.85 < typography.MIN_SIZE:
+            #    会长得明显不一样；到可读下限就停，再小贴出来就是灰线
+            if size * 0.85 < floor:
                 break
             size *= 0.85
         return None
@@ -2404,15 +2418,49 @@ def _plan_strict(c, out, font, want_ink, fill, space, untranslated):
     if best is not None:
         size, lines, box = best
         space.reserve(box)
-        return (c, out, fill, size, font, lines,
-                bool(lines) and len(lines) > 1, box)
-    # 缩到最小还放不下：仍然写，占住原框那一条。
-    # 不保留原文是客户明确要求的（「折行，必须翻译，不能保留原文」），
-    # 代价是这一处会偏小或伸出去一点，如实记进偏小清单。
-    width = font.text_length(out, fontsize=typography.MIN_SIZE)
-    box = _box_from(r.x0, base, typography.MIN_SIZE, width, 1)
+        # 第七项是「偏小」标志，供上层写进报告。
+        # 注意这里判的是字号，不是折行 —— 折行是客户明确授权的排版手段
+        # （「宽度不够允许加长、允许换行」），把它算成问题会虚报：
+        # 2026-12-08 那份图纸报了 34 处「字号被缩得很小」，其中 30 多处
+        # 其实只是正常折行，真正小到读不出的只有个位数。
+        # 门槛用 SMALL_MARK（0.62）而不是 SHRINK_FLOOR（0.80）：后者是
+        # 「该去救」的动作线，前者才是「客户看得出来」的感知线。
+        small = size < base_size * typography.SMALL_MARK
+        return (c, out, fill, size, font, lines, small, box)
+    # 缩到下限还放不下：仍然写，但**先在图框内折行**。
+    #
+    # 为什么不能直接单行写（2026-12-09 实测）：
+    #   下限从 3.5pt 抬到 5.5pt 之后，同一句的宽度多了近六成，
+    #   兜底那一行单行硬写出去，有 4 条横向伸出图框 19~59pt（2cm 上下），
+    #   客户的原话是「不能超出图纸的格子」—— 这比字小更不能接受。
+    #   折行只影响行数，不动字号，也仍然是译文（客户要求「必须翻译」）。
+    room_frame = max(space.frame.x1 - r.x0 - 1.0, r.width)
+    lines = textfit.wrap_text(font, out, room_frame, floor)
+    if lines:
+        widest = max(font.text_length(seg, fontsize=floor) for seg in lines)
+        for cand in (_box_down(r.x0, base, floor, widest, len(lines)),
+                     _box_from(r.x0, base, floor, widest, len(lines))):
+            if space.is_clear(cand, ignore=fill):
+                space.reserve(cand)
+                return (c, out, fill, floor, font, lines, True, cand)
+        # 折行也压着东西（右下角信息框里常见）：仍写，占位按折行后的框算，
+        # 后面的条目不会因为按单行占位而被挡得太远
+        box = _box_down(r.x0, base, floor, widest, len(lines))
+        space.reserve(box)
+        return (c, out, fill, floor, font, lines, True, box)
+
+    # 连折行都拆不开（单个词、型号、编号就宽过图框）：
+    # 这种串是标识符，折行等于毁掉它，超框又违反「不能出格子」，
+    # 只剩缩字号一条路 —— 而且这里允许缩到绝对下限 MIN_SIZE：
+    # 宁可这条认不出，也不能让一段识别码横穿到图框外面去。
+    width0 = font.text_length(out, fontsize=floor)
+    fit = floor
+    if room_frame > 0 and width0 > room_frame:
+        fit = max(typography.MIN_SIZE, floor * room_frame / width0)
+    width = font.text_length(out, fontsize=fit)
+    box = _box_from(r.x0, base, fit, width, 1)
     space.reserve(box)
-    return (c, out, fill, typography.MIN_SIZE, font, None, True, box)
+    return (c, out, fill, fit, font, None, True, box)
 
 
 def _align_center_sizes(plans):

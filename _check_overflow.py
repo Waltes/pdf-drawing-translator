@@ -24,6 +24,22 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import pymupdf
 
+# ---- 必须先切到定制版再 import core ----
+# edition.py 在 import 时就把版本定死了。不切的话这里跑的是通用版路径
+# （_plan_one，那套逻辑对字号的处理完全不同），量出来的数字不能用来
+# 判断定制版的严格排版 —— 2026-12-09 第一轮回归就是这么跑错的：
+# before/after 数字一模一样，因为两版都走的同一条通用版分支。
+if "--dynamic" in sys.argv:
+    import atexit
+    import shutil
+
+    _ROOT = os.path.dirname(os.path.abspath(__file__))
+    _ED = os.path.join(_ROOT, "edition.json")
+    _BAK = os.path.join(_ROOT, "_edition_backup_probe.json")
+    shutil.copy2(_ED, _BAK)
+    shutil.copy2(os.path.join(_ROOT, "editions", "dynamic.json"), _ED)
+    atexit.register(lambda: (shutil.copy2(_BAK, _ED), os.remove(_BAK)))
+
 from core import pdf_engine as PE
 from core.layout import _detect_frame
 

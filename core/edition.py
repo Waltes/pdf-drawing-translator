@@ -46,6 +46,10 @@ _DEFAULT = {
     "strict_layout": "",
     "uppercase": "",
     "word_export": "",
+    # 诊断包的收件人。两版同一个开发者，所以内置同一个地址 ——
+    # 「报告问题」不该让客户自己去问「发给谁」。改这里或 editions/*.json
+    # 的 feedback_to 都能改收件人，配置优先。
+    "feedback_to": "waltersound@live.cn",
 }
 
 _FILENAME = "edition.json"
@@ -286,3 +290,15 @@ def strict_layout():
         两种取向都成立，所以按发行版分开，不去改通用版的行为。
     """
     return _CFG["strict_layout"].strip().lower() in ("1", "true", "yes", "on")
+
+
+def feedback_to():
+    """
+    诊断包的默认收件人。
+
+    为什么内置而不是让用户在设置里填：
+        收件人是开发者地址，不是客户该操心的事。客户点「报告问题」时
+        唯一要回答的是「要不要发」，不该被问「发到哪个邮箱」。
+        留空则退回「只在本地生成、不发出去」的旧行为。
+    """
+    return _CFG["feedback_to"]

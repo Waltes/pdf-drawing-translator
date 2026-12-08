@@ -154,6 +154,23 @@ def _list_files(paths_in):
     return out
 
 
+def _recent(path, slack_min=5):
+    """
+    这个文件是不是本次会话开始之后写的。
+
+    为什么要判：启动崩溃日志是「上一次没打开」留下的，可能是半个月前
+    的事故。夹在这次的包里，排查时先被它带偏方向（2026-12-09 那份包里
+    就夹了 11-23 的启动错误，与本次无关）。
+    判不出来就带上 —— 宁可多一份材料，也不能把线索丢掉。
+    """
+    try:
+        started = runlog.SESSION.get("started") or ""
+        t0 = datetime.datetime.strptime(started, "%Y-%m-%d %H:%M:%S").timestamp()
+        return os.path.getmtime(path) >= t0 - slack_min * 60
+    except Exception:
+        return True
+
+
 def build(desc="", src_files=None, out_files=None,
           include_source=False, include_output=False,
           extra=None):
@@ -210,9 +227,10 @@ def build(desc="", src_files=None, out_files=None,
                    runlog.scrub(runlog.recent()))
         # 4. 磁盘上前几天的日志尾部，用于「昨天就不对」这类反馈
         _add_history(z)
-        # 5. 崩溃日志（启动失败时写的那份）
+        # 5. 崩溃日志（启动失败时写的那份）。只带本次会话开始之后写的：
+        #    旧的启动错误是上一场事故，夹进来只会把排查带偏。
         crash = os.path.join(paths.DATA_DIR, "启动错误.log")
-        if os.path.isfile(crash):
+        if os.path.isfile(crash) and _recent(crash):
             z.writestr("logs/startup-crash.log",
                        runlog.scrub(_read_text(crash)))
         # 6. 未译清单之类的散落报告，往往能直接指出问题在哪一行
@@ -341,8 +359,9 @@ def _readme(s):
     if s["included"].get("output_pdf"):
         add("  output/               本次翻译的成品 PDF（用户勾选附带）")
     add("")
-    add("── 请把这个文件直接发给开发者 ──")
-    add("压缩包不要解压、不要改名，原样发过来即可。")
+    add("── 这份包是怎么来的 ──")
+    add("由程序里的「报告问题」自动生成，正常情况程序会直接发给开发者；")
+    add("如果你是从本机文件里看到的这份包，说明发送没有成功，可以手动发过去。")
     add("")
     add("─" * 46)
     add("隐私说明：")
@@ -393,3 +412,160 @@ def upload(zip_path, url, timeout=60, field="file"):
             return (False, "服务器返回 %s" % code)
     except Exception as exc:
         return (False, "上传失败：%s" % exc)
+
+
+# ---------------------------------------------------------------- 邮件投递
+#
+# 为什么改成邮件：HTTP 上传要一台常年在线的服务器，这个工具没有；
+# 而开发者本来就有邮箱。内置收件人 + SMTP 发信，客户那边就是
+# 「点一下 → 报告到了」，中间不需要他理解什么是上传地址。
+#
+# 凭据存在用户配置的 feedback.smtp 里（host/user/password），
+# 不进安装包源码：源码里的密码等于公开的密码。
+
+# 附件上限。多数邮箱单封 25 MB，留出编码膨胀（base64 约 +37%）的余量
+MAIL_MAX_BYTES = 16 * 1024 * 1024
+
+
+def recipient(cfg=None):
+    """收件人：用户配置优先，其次发行版内置（editions/*.json 的 feedback_to）"""
+    try:
+        c = (cfg or {}).get("feedback") or {}
+        to = (c.get("mail_to") or "").strip()
+        if to:
+            return to
+    except Exception:
+        pass
+    try:
+        from . import edition
+        return (edition.feedback_to() or "").strip()
+    except Exception:
+        return ""
+
+
+def _smtp_conf(cfg=None):
+    """发信账号。缺任何一项都返回 None —— 半截配置发不出去，只会卡在那里"""
+    try:
+        s = ((cfg or {}).get("feedback") or {}).get("smtp") or {}
+    except Exception:
+        return None
+    host = (s.get("host") or "").strip()
+    user = (s.get("user") or "").strip()
+    pwd = s.get("password") or ""
+    if not (host and user and pwd):
+        return None
+    use_ssl = str(s.get("ssl", "1")).strip().lower() in ("1", "true", "yes", "on")
+    try:
+        port = int(s.get("port") or (465 if use_ssl else 587))
+    except Exception:
+        port = 465 if use_ssl else 587
+    return {"host": host, "port": port, "user": user, "password": pwd,
+            "ssl": use_ssl, "sender": (s.get("from") or user).strip()}
+
+
+def mail_ready(cfg=None):
+    """能不能发信。界面据此决定按钮是「发送」还是「保存到本地」"""
+    return bool(recipient(cfg) and _smtp_conf(cfg))
+
+
+def send_mail(zip_path, to=None, cfg=None, timeout=45):
+    """
+    把诊断包当附件发出去。返回 (是否成功, 说明)。
+
+    任何失败都只返回一句中文说明，不抛异常 —— 这个函数是在后台线程里
+    为「用户本来就不顺心」的场景服务的，它自己不能再炸一次。
+    """
+    import smtplib
+    import ssl as _ssl
+    from email.message import EmailMessage
+
+    to = (to or recipient(cfg)).strip()
+    if not to:
+        return (False, "未配置收件人")
+    conf = _smtp_conf(cfg)
+    if not conf:
+        return (False, "未配置发信账号")
+
+    try:
+        size = os.path.getsize(zip_path)
+    except Exception as exc:
+        return (False, "读不到诊断包：%s" % exc)
+
+    ver = runlog.SESSION.get("version") or "?"
+    ed = runlog.SESSION.get("edition") or ""
+    msg = EmailMessage()
+    msg["Subject"] = "【%s %s】诊断包 %s" % (
+        "PDF 翻译工具", ver + (" " + ed if ed else ""),
+        os.path.basename(zip_path))
+    msg["From"] = conf["sender"]
+    msg["To"] = to
+    body = [
+        "这是用户点了「报告问题」后程序自动生成的诊断包。",
+        "",
+        "版本：%s %s" % (ver, ed),
+        "时间：%s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "机器：%s" % platform.platform(),
+        "",
+    ]
+    if size <= MAIL_MAX_BYTES:
+        body.append("日志与运行参数见附件；包内不含图纸文件本身。")
+    else:
+        body.append("包体积 %.1f MB，超过邮件附件上限，未附带。"
+                    "完整包留在客户机器的 feedback 目录里。" % (size / 2 ** 20))
+    msg.set_content("\n".join(body))
+
+    if size <= MAIL_MAX_BYTES:
+        try:
+            with open(zip_path, "rb") as f:
+                msg.add_attachment(f.read(), maintype="application",
+                                   subtype="zip",
+                                   filename=os.path.basename(zip_path))
+        except Exception as exc:
+            return (False, "读取附件失败：%s" % exc)
+
+    try:
+        if conf["ssl"]:
+            ctx = _ssl.create_default_context()
+            with smtplib.SMTP_SSL(conf["host"], conf["port"],
+                                  timeout=timeout, context=ctx) as srv:
+                srv.login(conf["user"], conf["password"])
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(conf["host"], conf["port"],
+                              timeout=timeout) as srv:
+                srv.starttls(context=_ssl.create_default_context())
+                srv.login(conf["user"], conf["password"])
+                srv.send_message(msg)
+    except Exception as exc:
+        return (False, "发信失败：%s" % exc)
+    runlog.info("诊断包已发往 %s（%.1f KB）", to, size / 1024.0)
+    return (True, "已发送到 %s" % to)
+
+
+def deliver(zip_path, cfg=None):
+    """
+    统一投递：能发信就发信，发不了再试上传地址，都不行就留在本地。
+
+    返回值第三项是「通道」：mail / upload / none。界面按它说一句人话，
+    不再要求用户理解「上传地址」这种词。
+    """
+    to = recipient(cfg)
+    if mail_ready(cfg):
+        ok, note = send_mail(zip_path, to, cfg)
+        if ok:
+            return (True, note, "mail")
+        # 发信失败（授权码过期、网络被拦）再试 HTTP，最后才认输
+        url = ((cfg or {}).get("feedback") or {}).get("upload_url") or ""
+        if url:
+            ok2, note2 = upload(zip_path, url)
+            if ok2:
+                return (True, "已上传", "upload")
+            return (False, "%s；%s" % (note, note2), "none")
+        return (False, note, "none")
+    url = ((cfg or {}).get("feedback") or {}).get("upload_url") or ""
+    if url:
+        ok, note = upload(zip_path, url)
+        return (ok, note, "upload" if ok else "none")
+    if to:
+        return (False, "本机还没配置发信账号，报告已保存在：%s" % zip_path, "none")
+    return (False, "报告已保存在：%s" % zip_path, "none")

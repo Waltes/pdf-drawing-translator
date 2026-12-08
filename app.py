@@ -1117,14 +1117,14 @@ class SettingsDialog:
     # ---------------- 问题反馈页 ----------------
     def _build_fb(self, parent):
         """
-        问题反馈页：只有一个上传地址。
+        问题反馈页：收件人 + 是否连带图纸。
 
-        为什么单独开一页而不是塞进「外观」或「接口」：
-        这个地址决定的是「客户点一下报告问题，材料是自己发还是自动送到」。
-        能自动送的，客户会真去点；要自己找微信发文件的，多数就懒得报了 ——
-        而反馈量直接决定下一版改什么。
+        为什么还要这一页：
+        收件人内置了开发者邮箱，正常情况客户一次都不用进来。但两件事必须
+        留个手动入口 —— 换开发者（换地址）、以及偶尔要连带图纸排查
+        （图纸是客户资料，得由他本人决定，不能默认勾上）。
 
-        默认留空：不填就只在本地生成压缩包，绝不向外发任何东西。
+        收件人默认为空时不发信，只在本地生成压缩包。
         一个会悄悄上传数据的翻译工具，客户单位的信息安全审查过不去。
         """
         t = self.theme
@@ -1139,37 +1139,60 @@ class SettingsDialog:
                  font=t.font(t.font_size + 1, bold=True)).pack(fill="x")
         tk.Label(
             b,
-            text=T("主界面右下角有「报告问题」。点它会把运行日志和本次参数打包，"
-                   "方便开发者查清哪一步出了问题。"),
+            text=T("主界面右下角有「报告问题」。点一下就把运行日志和本次参数"
+                   "打包发到下面这个邮箱，不用写描述、也不用自己找文件。"),
             bg=CARD_BG, fg=TEXT_DIM, justify="left", wraplength=t.px(560),
             font=t.font(t.font_size - 1), anchor="w").pack(
                 fill="x", pady=(t.px(6), t.px(16)))
 
         wrap = tk.Frame(b, bg=CARD_BG)
         wrap.pack(fill="x")
-        tk.Label(wrap, text=T("上传地址"), bg=CARD_BG, fg=TEXT_DIM, anchor="w",
+        tk.Label(wrap, text=T("收件邮箱"), bg=CARD_BG, fg=TEXT_DIM, anchor="w",
                  width=10 if not i18n.is_en() else 14,
                  font=t.font(t.font_size - 1)).pack(side="left")
         self.ent_fb = tk.Entry(wrap, bg=CARD_BG_ALT, fg=TEXT,
                                insertbackground=t.accent, relief="flat", bd=0,
                                font=t.font(t.font_size), highlightthickness=1,
                                highlightbackground=BORDER, highlightcolor=t.accent)
-        self.ent_fb.insert(0, fb_cfg.get("upload_url") or "")
+        # 预填内置收件人：用户在设置里看到的是一个完整地址，
+        # 不是空白框 —— 空白会让人以为「要自己填才能用」。
+        try:
+            _to = feedback_mod.recipient(load_config()) if feedback_mod else ""
+        except Exception:
+            _to = ""
+        self.ent_fb.insert(0, fb_cfg.get("mail_to") or _to)
         self.ent_fb.pack(side="left", fill="x", expand=True, ipady=t.px(4))
 
+        # 附带图纸开关。默认关，措辞直接写后果 —— 这个框一旦勾错，
+        # 客户的结构尺寸就出去了，不能靠「应该不会有人勾」来兜底。
+        self.var_fb_docs = tk.StringVar(
+            value="1" if fb_cfg.get("include_docs") else "0")
+        docs = tk.Frame(b, bg=CARD_BG)
+        docs.pack(fill="x", pady=(t.px(14), 0))
+        tk.Checkbutton(
+            docs, text=T("报告时连同本次图纸一起发（默认不带）"),
+            variable=self.var_fb_docs, onvalue="1", offvalue="0",
+            bg=CARD_BG, fg=TEXT, activebackground=CARD_BG,
+            activeforeground=TEXT, selectcolor=CARD_BG_ALT, bd=0,
+            highlightthickness=0, anchor="w",
+            font=t.font(t.font_size - 1), cursor="hand2").pack(fill="x")
+        tk.Label(docs, text=T("   图纸里有尺寸、结构，可能还有客户名称。"
+                             "只有你自己确认可以外发时才勾。"),
+                 bg=CARD_BG, fg=t.warn, justify="left", wraplength=t.px(540),
+                 font=t.font(t.font_size - 2), anchor="w").pack(fill="x")
+
         notes = (
-            T("留空（默认）：压缩包只存在你自己电脑上，不会向任何地方发送数据。"),
-            T("填了地址：点「报告问题」后会把这个压缩包上传到你填的那个地址，"
-              "界面上会显示「正在上传到…」。"),
-            T("日志里的 AI 接口密钥在打包时已自动打码；图纸文件默认不打包，"
-              "要带必须手动勾选。"),
+            T("默认只发日志与运行参数：AI 接口密钥已自动打码，图纸不带。"),
+            T("发信需要本机配置一个发信账号；没有配置时报告只保存在本机，"
+              "界面会告诉你包在哪里。"),
+            T("流程图与数据都在本机处理，程序不会在后台偷偷上传任何东西。"),
         )
         for i, n in enumerate(notes):
-            tk.Label(b, text=("· " if i else "· ") + n, bg=CARD_BG,
-                     fg=TEXT_FAINT if i != 1 else TEXT_DIM,
+            tk.Label(b, text="· " + n, bg=CARD_BG,
+                     fg=TEXT_DIM if i == 0 else TEXT_FAINT,
                      justify="left", wraplength=t.px(560),
                      font=t.font(t.font_size - 2), anchor="w").pack(
-                         fill="x", pady=(t.px(10), 0))
+                         fill="x", pady=(t.px(8), 0))
 
     # ---------------- 外观页 ----------------
     def _build_look(self, parent):
@@ -1574,11 +1597,18 @@ class SettingsDialog:
         cfg = load_config()
         cfg["llm"] = self.llm_cfg
         cfg["ui"] = self.ui_cfg
-        # 问题反馈的上传地址。只在输入框存在时写回 —— 老界面（或反馈组件
-        # 没加载起来）没有这个控件，写一个 None 进去，下次读的时候
-        # `cfg.get("feedback") or {}` 会把整个键当成假值，配置被静默清掉。
+        # 问题反馈：收件人 + 是否连带图纸。只在控件存在时写回 ——
+        # 老界面（或反馈组件没加载起来）没有这些控件，写 None 进去会让
+        # 下次 `cfg.get("feedback") or {}` 把整个键当假值，配置被静默清掉。
+        # 必须 merge 而不是整个键覆盖 —— feedback 段里还有 smtp（发信账号）
+        # 和 upload_url（旧的 HTTP 通道），覆盖掉的后果是「保存一次设置，
+        # 发信账号就没了」，而界面不会有任何提示。
         if getattr(self, "ent_fb", None) is not None:
-            cfg["feedback"] = {"upload_url": self.ent_fb.get().strip()}
+            fb = dict(cfg.get("feedback") or {})
+            fb["mail_to"] = self.ent_fb.get().strip()
+            if getattr(self, "var_fb_docs", None) is not None:
+                fb["include_docs"] = self.var_fb_docs.get() == "1"
+            cfg["feedback"] = fb
         # 旧版本存过的 xlsx_font 已作废：字体固定，保存时顺手清掉这个死键
         cfg.pop("xlsx_font", None)
         # Word 自动导出开关。只在开关控件存在时才写回去 ——
@@ -1841,6 +1871,10 @@ class App(ExcelSheetMixin, GlassWindow):
         # 预览当前显示的是哪个文件（源或成品路径），换文件时用来判重
         self._preview_path = None
         self._fb_dlg = None
+        # 自动上报的记账：本次运行已经报过的异常签名（同一异常不重复发），
+        # 以及总次数上限 —— 一个人反复试同一份坏文件时，不该把邮箱刷满。
+        self._auto_reported = set()
+        self._auto_report_count = 0
 
         self._build_ui()
         self._fill_list()
@@ -2772,6 +2806,18 @@ class App(ExcelSheetMixin, GlassWindow):
         except Exception:
             return False
 
+    def fb_include_docs(self):
+        """
+        报告问题要不要连带图纸。
+
+        默认关，而且只有用户自己到设置里打开才生效 —— 图纸是客户资料，
+        「点报告问题」不等于「同意把图纸发出去」，这两件事必须分开授权。
+        """
+        try:
+            return bool((self.cfg.get("feedback") or {}).get("include_docs"))
+        except Exception:
+            return False
+
     def _export_one(self, pdf_path, docx_path, mode=None):
         """
         转一份，返回 (是否成功, 说明)。在工作线程里调用。
@@ -2981,6 +3027,63 @@ class App(ExcelSheetMixin, GlassWindow):
         self._preview_locked = True
 
     # ----------------------------- 反馈 -----------------------------
+    # 每次运行最多自动发几份。反复失败的场景（同一份坏文件连点五次）
+    # 不该把开发者邮箱刷满。
+    AUTO_REPORT_MAX = 3
+
+    def _auto_report(self, exc):
+        """
+        转换抛异常时自动上报：建包 → 投递 → 在日志里留一行结果。
+
+        为什么自动（2026-12-09 定）：出问题时用户最没耐心，也最不知道
+        该怎么描述；让他先点窗口、再找文件、再发微信，十有八九就放弃了，
+        而这类异常恰恰是最需要现场材料的一种。所以默认替用户做完，
+        只告诉他结果，不要求他配合任何一步。
+
+        去重：同一异常签名一次运行只发一次；总数上限 AUTO_REPORT_MAX。
+        带不带图纸：绝不带 —— 用户没有对这一次做过任何授权。
+        """
+        if feedback_mod is None:
+            return
+        if self._auto_report_count >= self.AUTO_REPORT_MAX:
+            return
+        sig = "%s: %s" % (type(exc).__name__, str(exc)[:80])
+        if sig in self._auto_reported:
+            return
+        self._auto_reported.add(sig)
+        self._auto_report_count += 1
+
+        cfg = dict(self.cfg or {})
+        src = list(self._task_src)
+        out = list(self._task_out)
+        extra = {"自动上报": True, "异常": sig}
+
+        def run():
+            # 工作线程不碰任何 Tk 对象，只往队列里放结果
+            try:
+                zp, _sum = feedback_mod.build(
+                    desc="自动上报：转换过程中抛出异常",
+                    src_files=src, out_files=out,
+                    include_source=False, include_output=False,
+                    extra=extra)
+                ok, note, _ch = feedback_mod.deliver(zp, cfg)
+            except Exception as exc2:
+                if runlog:
+                    runlog.exception("自动上报失败")
+                ok, note = False, str(exc2)
+            if ok:
+                msg = T("   这次出错的信息已自动发给开发者（不含图纸），"
+                        "你不用再做别的。")
+            else:
+                msg = "   " + i18n.fmt("出错信息没能自动发出（{r}），"
+                                       "已保存在本机。", r=note)
+            self.msg_q.put(("log", (msg, "dim")))
+
+        try:
+            threading.Thread(target=run, name="auto-report", daemon=True).start()
+        except Exception:
+            pass
+
     def _open_feedback(self):
         """
         打开「报告问题」。
@@ -3402,6 +3505,14 @@ class App(ExcelSheetMixin, GlassWindow):
                         self.msg_q.put(("log", ("   " + review.ai_note, "dim")))
                 # 翻译版是主交付物，记账时用它做归属
                 outputs.append(out_path)
+                # 产出文件夹在文件落盘这一刻就登记。
+                # 原来登记在这串收尾的最后（Word、清单、日志全走完才记），
+                # 结果 2026-12-09 那次收尾里的参数撞名异常把登记整段跳过：
+                # 成品 3.4 MB 明明已经写好，界面却判「没有产出文件」，
+                # 客户以为白跑一趟。登记必须紧跟落盘，不能被后面的
+                # 「报告、清单、Word」取消掉 —— 那些都是附加物，失败也不该
+                # 让一份已经存在的图纸变成不存在。
+                folders.append(folder)
 
                 # ---- 标注版 ----
                 marks = stats.get("metric_marks") or 0
@@ -3523,8 +3634,17 @@ class App(ExcelSheetMixin, GlassWindow):
                             for pg, src_t, dst_t in small:
                                 f.write(i18n.fmt("第 {p} 页  {s} → {d}",
                                                  p=pg, s=src_t, d=dst_t) + "\n")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # 这里原来是一句 except: pass。后果是 2026-12-09 那次：
+                    # fmt() 参数撞名，清单只写出一行标题就断了，界面照样
+                    # 往下走「全部完成」，客户拿到一份没有内容的清单还以为
+                    # 「这次没漏」。报告写不全必须让人知道，至少留进日志。
+                    if runlog:
+                        runlog.exception("未译清单写入失败（%s）", miss_file)
+                    self.msg_q.put(("log", (
+                        i18n.fmt("   未译清单没能写完整（{e}），"
+                                 "译文文件本身不受影响。",
+                                 e=type(exc).__name__), "warn")))
                 if outlined:
                     self.msg_q.put(("log", (
                         i18n.fmt("   ✗ 还有 {n} 处曲线文字改不动，图上仍是英文：",
@@ -3574,7 +3694,9 @@ class App(ExcelSheetMixin, GlassWindow):
                                      "请对照原图核实后再下料。",
                                      f=os.path.basename(check_file)), "warn")))
 
-                folders.append(folder)
+                # 登记已提前到译文落盘那一刻（见上面 outputs.append 之后）。
+                # 在这里再记一次，只会在异常重入时重复登记，
+                # 而真正要防的场景（收尾中途抛异常）照样救不回来。
                 # ---- Word 版：设置里开了自动就当场转一份 ----
                 # 登记不在这里 —— 译文写出来那一刻就登记过了（见 process_pdf
                 # 之后），放在这一串收尾的末尾会让中途异常吃掉一整次翻译。
@@ -3592,13 +3714,20 @@ class App(ExcelSheetMixin, GlassWindow):
                 # 跳过和失败的留在列表里，方便直接重试。
                 self.msg_q.put(("dequeue", path))
 
-        except Exception:
+        except Exception as exc:
             # 这里是最需要留痕的地方：整轮转换的外层兜底，吞掉之后
             # 界面上只有一行红字，客户把窗口一关就什么都不剩了。
             if runlog:
                 runlog.exception("转换过程中抛出异常（当前文件：%s）",
                                  (runlog.SESSION.get("task") or {}).get("当前文件", "?"))
             self.msg_q.put(("log", (T("转换出错：") + "\n" + traceback.format_exc(), "err")))
+            # 顺手把现场材料发给开发者。用户什么都不用做 —— 这一步
+            # 失败也不影响他继续用，只是日志里多一行说明。
+            try:
+                self._auto_report(exc)
+            except Exception:
+                if runlog:
+                    runlog.exception("自动上报调度失败")
         finally:
             st = self.translator.stats
             usage = self.translator.llm.usage
